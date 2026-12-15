@@ -7,7 +7,15 @@
 		"noEmit": true,
 		"allowImportingTsExtensions": true,
 		"skipLibCheck": true,
-		"types": ["node"]
+		"types": [
+			"node"
+		]
 	},
-	"include": ["extension/*.ts", "test/mock-incus.ts", "test/ops.test.ts"]
+	"include": [
+		"extension/*.ts",
+		"test/mock-incus.ts",
+		"test/ops.test.ts",
+		"test/pienv-ops.test.ts",
+		"test/incus-cli-shim.ts"
+	]
 }

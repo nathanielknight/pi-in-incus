@@ -34,6 +34,8 @@ extension/
   incus-client.ts   Incus REST client: unix socket or HTTPS + client cert, files API, exec over websockets,
                     operations, instance state, snapshots. Depends on Node built-ins + `ws`.
   incus-ops.ts      The four *Operations on top of the client, plus host↔guest path mapping.
+  pi-env-incus.ts   Alternative backend: pi's own pi-env daemon deployed into the guest and reached over
+                    an Incus exec (in-process REST transport or the `incus exec` CLI), adapted to pi's ops.
   index.ts          The pi extension: overrides read/write/edit/bash, routes `!cmd` too, rewrites
                     the system prompt's <cwd>, handles autostart/readiness/devbox; adds /incus,
                     /incus-snapshot, /incus-restore and /devbox-refresh.
@@ -47,6 +49,9 @@ test/
   ops.test.ts       20 tests: pi's real tools against the mock.
   e2e-session.test.ts + run-e2e.sh   A full pi AgentSession with a scripted model, run inside pi's harness.
   e2e-codemode.test.ts               The same code-mode script with and without the extension.
+  pienv-conformance.test.ts + run-pienv.sh   pi-env's own conformance suite over both Incus transports.
+  pienv-ops.test.ts                  pi's tools on the pi-env backend, recovery, REST-vs-pi-env benchmark.
+  incus-cli-shim.ts                  Stand-in `incus exec -T` (for hosts without Incus).
 REQUIREMENTS.md     Detailed host/VM/network/security/config-management requirements, with devbox.
 notes.md            Running lab notes.
 ```
@@ -66,7 +71,9 @@ PI_INCUS_PROJECT=pi-agents pi -e ./extension --incus pi-sandbox
 Configuration is through environment variables, documented at the top of `extension/index.ts`:
 `PI_INCUS_ENDPOINT` (unix socket or `https://…`), `PI_INCUS_PROJECT`, `PI_INCUS_TLS_*`,
 `PI_INCUS_WORKDIR` (`/workspace`), `PI_INCUS_USER/UID/GID/HOME` (`agent`/1000/1000),
-`PI_INCUS_AUTOSTART`, `PI_INCUS_SNAPSHOT_ON_START`, `PI_INCUS_DEVBOX` (`auto`|`off`), `PI_INCUS_ENV`.
+`PI_INCUS_AUTOSTART`, `PI_INCUS_SNAPSHOT_ON_START`, `PI_INCUS_DEVBOX` (`auto`|`off`), `PI_INCUS_ENV`,
+`PI_INCUS_BACKEND` (`rest`|`pi-env`) and `PI_INCUS_PI_ENV_DAEMON` (see
+[the pi-env evaluation](#evaluation-pi-env-over-incus-exec)).
 
 ## How each tool maps to the Incus API
 
@@ -144,11 +151,66 @@ Code mode can't replace this project in other ways either:
 - **QuickJS isn't a usable sandbox on its own.** An agent restricted to code mode *without* a shell
   tool can't compile code or run tests.
 
-A related finding: `packages/env` (`pi-env`) is pi's own remote-execution layer. It pairs a Rust
-daemon with a stdin/stdout protocol and is used by the experimental **Durable** harness, not by the
-`pi` CLI. Its `Connection` accepts any launch command, so
-`incus exec <vm> -- <pi-env path>` could serve as the transport for a Durable-based agent. That's worth
-revisiting if Durable becomes the main harness.
+A related finding, `packages/env` (`pi-env`), is evaluated [below](#evaluation-pi-env-over-incus-exec): it works over an Incus exec and is now an optional backend.
+
+## Evaluation: pi-env over `incus exec`
+
+`packages/env` (pi-env) is pi's own remote-execution layer: a Rust daemon that speaks a framed
+protocol on stdin/stdout, plus `RemoteExecutionEnv`, the client implementing Durable's `ExecutionEnv`.
+Its `Connection` takes either a launch `command` or an arbitrary byte-stream `transport`, so the daemon
+can run inside the VM and be reached through an Incus exec. Both ways were built and tested:
+
+- **In-process transport (recommended):** the daemon's stdin/stdout are the websockets of one
+  long-lived Incus REST exec (`IncusClient.openExec`). It needs no `incus` binary and uses the same
+  unix-socket or restricted-TLS credentials as the lifecycle calls.
+- **CLI command:** `incus exec --force-noninteractive --user 1000 … <vm> -- <daemon>`, with
+  `serve --token` appended by pi-env. From the Incus source: piped stdin runs non-interactively, EOF
+  is forwarded, and SIGTERM/SIGINT/SIGHUP are forwarded to the program, so pi-env's shutdown (stdin
+  EOF, then SIGTERM) works through the CLI.
+
+The daemon is deployed the way pi-env's ssh connector does it, but through the files API. The client
+checks the guest's architecture, uploads the binary to `~/.local/share/pi/tools/pi-env-<sha256>`
+under a temporary name, verifies its hash, then renames it into place. The check is redone at every
+daemon start, so a snapshot restore that removes the binary heals itself. Choose the backend with
+`PI_INCUS_BACKEND=pi-env`. Instance lifecycle (autostart, readiness, snapshots, devbox setup) stays
+on the REST client in both modes.
+
+**Results** (mock incusd, daemon built from source with `cargo build --release`):
+
+| Check | Result |
+|---|---|
+| pi-env's own conformance suite (the contract `RemoteExecutionEnv` must meet), in-process transport | **29/29** |
+| The same suite through the `incus exec` CLI path | **29/29** |
+| The same suite over a plain pipe (upstream baseline, same binary) | 58/58 (two suites) |
+| pi's tools on pi-env as uid 1000: deploy and reuse, read/write/edit, guest-kernel EACCES, no host env leak, streaming, timeout, connection close kills commands, redeploy after daemon death | **10/10** |
+| Session and code-mode e2e with `PI_INCUS_BACKEND=pi-env` | **4/4**; a missing-daemon negative control fails exactly the 2 tests that route tools through the extension |
+
+**REST backend vs pi-env backend:**
+
+| | REST (files API + one exec per command) | pi-env over an Incus exec |
+|---|---|---|
+| Requests per operation | 4 HTTP exchanges for a read (access + read), 2 for a write, 6 for a command (POST, 4 websockets, wait) | none new: frames on one stream |
+| Measured on the mock (ms/op) | read 0.98, write 0.46, `bash true` 4.37 | read 0.56, write 0.16, `bash true` 1.85 |
+| Permissions | Files API runs as root in the guest; ownership is set via headers and access is checked client-side from mode bits | Daemon runs as the agent, so the guest kernel enforces everything (ACLs, groups, read-only mounts) |
+| Killing commands | Control-socket signal, plus a `/proc` sweep for an env marker. Linux and `/proc` only, but **also catches `setsid` escapes** | SIGKILL to the command's group and every other group in its session (pidfd-safe); `setsid` escapes. The daemon kills everything when the stream ends or after 30 s of silence |
+| Connection loss | Stateless: each operation stands alone | In-flight requests fail; the next one starts and redeploys a daemon (tested) |
+| Extra capabilities | none | `watch` (inotify), `listFiles`/fuzzy search, PTYs including kept terminals, `process` pipes (e.g. an MCP server in the VM), output windowing on slow links |
+| Durable harness | Would need an adapter | `RemoteExecutionEnv` *is* Durable's `ExecutionEnv`: plug-and-play |
+| Host dependencies | `ws` | + `@earendil-works/pi-env` (with chord and pi-durable), and a daemon binary per guest arch (~7 MB; npm releases ship them, a source checkout needs `cargo`) |
+| Guest dependencies | incus-agent, `/bin/sh`, `/proc` tools | + `uname`, `sha256sum`, `mv`; a writable home for the daemon |
+| Stability risk | Incus's stable REST API, plus my small client | pi-env protocol v1 (versioned, feature flags), but `ExecutionEnv` comes from `pi-durable`, marked experimental ("API changes without notice") |
+
+**Verdict:** pi-env over an Incus exec works and is the better data path. It has fewer round trips,
+the guest kernel enforces permissions, its semantics are conformance-tested upstream and maintained
+by the pi authors, and it brings watching, terminals and process pipes for free. Use the in-process
+transport rather than the CLI. Keep the REST client for lifecycle and deployment; the implemented
+hybrid does exactly that. Two reasons it isn't the default yet:
+- It hasn't run against a real incusd and incus-agent, where exec setup costs more than on the mock.
+  That would widen pi-env's lead, but it is unmeasured.
+- It couples the extension to pi-durable's experimental `ExecutionEnv` types.
+
+If commands that `setsid` away must die too, keep the REST marker sweep as an extra cleanup step on
+timeout. That is cheap to add on top of pi-env.
 
 ### Six bugs found by testing (fixed)
 
@@ -199,6 +261,16 @@ mkdir -p node_modules/@earendil-works
 ln -s $PWD/pi-mono/packages/coding-agent node_modules/@earendil-works/pi-coding-agent
 ln -s $PWD/pi-mono/packages/ai          node_modules/@earendil-works/pi-ai
 ln -s $PWD/pi-mono/node_modules/ws      node_modules/ws
+ln -s $PWD/pi-mono/packages/env         node_modules/@earendil-works/pi-env     # pi-env backend only
+ln -s $PWD/pi-mono/packages/chord       node_modules/@earendil-works/chord
+ln -s $PWD/pi-mono/packages/durable     node_modules/@earendil-works/pi-durable
 node --test test/ops.test.ts                 # needs root (spawns commands as uid 1000)
 PI_MONO=$PWD/pi-mono ./test/run-e2e.sh
+
+# pi-env backend: build the daemon, then
+(cd pi-mono/packages/env/daemon && cargo build --release --locked)
+export PI_ENV_DAEMON=$PWD/pi-mono/packages/env/daemon/target/release/pi-env
+node --test test/pienv-ops.test.ts
+PI_MONO=$PWD/pi-mono ./test/run-pienv.sh
+PI_INCUS_BACKEND=pi-env PI_INCUS_PI_ENV_DAEMON=$PI_ENV_DAEMON PI_MONO=$PWD/pi-mono ./test/run-e2e.sh
 ```

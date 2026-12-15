@@ -73,6 +73,17 @@ export interface ExecOptions {
 	killSignal?: number;
 }
 
+/** A running command with an open stdin (see IncusClient.openExec). */
+export interface ExecStream {
+	write(data: Uint8Array): void;
+	/** Send EOF on stdin. */
+	closeStdin(): void;
+	/** Deliver a signal to the command through the control websocket. */
+	signal(sig: number): void;
+	/** The exit code, once the operation completed. */
+	exit: Promise<number>;
+}
+
 interface RawResponse {
 	status: number;
 	headers: http.IncomingHttpHeaders;
@@ -389,8 +400,16 @@ export class IncusClient {
 	 * Run a command non-interactively with separate stdout/stderr streams.
 	 * Resolves with the exit code reported by Incus.
 	 */
-	async exec(name: string, command: string[], opts: ExecOptions = {}): Promise<number> {
-		if (opts.signal?.aborted) throw new Error("aborted");
+	/**
+	 * Start a command and keep its stdin open: a long-lived, bidirectional byte stream (what a protocol
+	 * daemon such as pi-env needs). `exit` resolves with the exit code once the operation finished and
+	 * stdout/stderr drained (at most 2s after the exit: a background child can hold the pipes open).
+	 */
+	async openExec(
+		name: string,
+		command: string[],
+		opts: Omit<ExecOptions, "stdin" | "signal" | "killSignal"> = {},
+	): Promise<ExecStream> {
 		const env = await this.json<OperationMetadata>("POST", `${this.inst(name)}/exec`, {
 			command,
 			environment: opts.environment ?? {},
@@ -424,30 +443,58 @@ export class IncusClient {
 			});
 		const outDone = drained(stdout, opts.onStdout);
 		const errDone = drained(stderr, opts.onStderr);
+		stdin.on("error", () => {});
+		control.on("error", () => {});
 
-		if (opts.stdin && opts.stdin.length > 0) stdin.send(opts.stdin, { binary: true });
-		// EOF on stdin: an empty text message, as the Go client sends (shared/ws/rwc.go).
-		stdin.send("", { binary: false }, () => stdin.close());
-
-		const kill = () => {
-			if (control.readyState === WebSocket.OPEN) {
-				control.send(JSON.stringify({ command: "signal", signal: opts.killSignal ?? 9 }));
-			}
-		};
-		opts.signal?.addEventListener("abort", kill, { once: true });
-
-		try {
-			const op = await this.waitOperation(opUrl);
-			// Normally the server closes stdout/stderr right after the command exits; a background
-			// process that inherited the pipes can keep them open, so only wait a little for the tail.
-			await Promise.race([Promise.all([outDone, errDone]), new Promise((r) => setTimeout(r, 2000))]);
-			const ret = op.metadata?.return;
-			return typeof ret === "number" ? ret : -1;
-		} finally {
-			opts.signal?.removeEventListener("abort", kill);
+		let stdinClosed = false;
+		const terminateAll = () => {
 			for (const ws of [control, stdin, stdout, stderr]) {
 				if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.terminate();
 			}
+		};
+		const exit = (async () => {
+			try {
+				const op = await this.waitOperation(opUrl);
+				await Promise.race([Promise.all([outDone, errDone]), new Promise((r) => setTimeout(r, 2000))]);
+				const ret = op.metadata?.return;
+				return typeof ret === "number" ? ret : -1;
+			} finally {
+				terminateAll();
+			}
+		})();
+
+		return {
+			write: (data) => {
+				if (!stdinClosed && stdin.readyState === WebSocket.OPEN) stdin.send(data, { binary: true });
+			},
+			closeStdin: () => {
+				if (stdinClosed) return;
+				stdinClosed = true;
+				// EOF on stdin: an empty text message, as the Go client sends (shared/ws/rwc.go).
+				if (stdin.readyState === WebSocket.OPEN) stdin.send("", { binary: false }, () => stdin.close());
+			},
+			signal: (sig) => {
+				if (control.readyState === WebSocket.OPEN) control.send(JSON.stringify({ command: "signal", signal: sig }));
+			},
+			exit,
+		};
+	}
+
+	/**
+	 * Run a command non-interactively with separate stdout/stderr streams.
+	 * Resolves with the exit code reported by Incus.
+	 */
+	async exec(name: string, command: string[], opts: ExecOptions = {}): Promise<number> {
+		if (opts.signal?.aborted) throw new Error("aborted");
+		const stream = await this.openExec(name, command, opts);
+		if (opts.stdin && opts.stdin.length > 0) stream.write(opts.stdin);
+		stream.closeStdin();
+		const kill = () => stream.signal(opts.killSignal ?? 9);
+		opts.signal?.addEventListener("abort", kill, { once: true });
+		try {
+			return await stream.exit;
+		} finally {
+			opts.signal?.removeEventListener("abort", kill);
 		}
 	}
 

@@ -154,3 +154,61 @@ Read `packages/coding-agent/docs/codemode.md` and `src/extensions/codemode/{tool
   launcher command, so `["incus","exec",vm,"--",<pi-env path>]` would be a plausible transport for a
   Durable-based agent — an alternative to the REST client here, worth evaluating if Durable becomes
   the main harness.
+
+## 2026-12-15 (evening): evaluating pi-env over `incus exec`
+
+### What pi-env is (read docs/protocol.md, docs/semantics.md, src/connection.ts, daemon/src)
+- Rust daemon `pi-env serve --token <hex>` speaking a framed protocol on stdin/stdout (sync line
+  `PI-ENV <token>`, then frames: u32 len, u8 type, u32 id, u32 jsonLen, json, raw payload;
+  request/result/error/event/cancel/ping). Ops: lstat/realpath/write/open/pread/readdir/…,
+  `exec`, `pty` (+ kept terminals), `process` (pipes, e.g. MCP servers), `watch`, `listFiles`, fuzzy
+  `search`. Client: `Connection` + `RemoteExecutionEnv` (= Durable's `ExecutionEnv`).
+- `Connection` takes either `command` (argv it appends `serve --token` to; may be an async function
+  run at every start) or `transport(token, events, signal)` (any byte stream). Both fit Incus.
+- Semantics: each command in its own session; timeout/abort/cleanup SIGKILL the group *and every
+  other group of the session* (via pidfd, Linux); only `setsid` escapes. Daemon kills everything it
+  started on stdin EOF / SIGTERM / 30 s without bytes; both sides ping every 5 s. Lost connection →
+  in-flight requests fail `{lost:true}`, next request starts a new daemon.
+- Not used by the coding-agent CLI (its deps don't include pi-env); used by experimental Durable.
+- Source checkout ships no daemon binaries (`bin/` comes from CI) → built with cargo:
+  `cargo build --release --locked` (Rust 1.100.1 via rust-toolchain.toml) → 6.9 MB static-ish binary.
+
+### What I built
+- `IncusClient.openExec()`: long-lived bidirectional exec (stdin stays open); `exec()` now uses it.
+- `extension/pi-env-incus.ts`:
+  - `deployPiEnv`: `uname -m` → pick binary → push via files API to
+    `~/.local/share/pi/tools/pi-env-<sha256[:32]>` (same naming as pi-env's ssh deploy) to a temp
+    name, verify `sha256sum`, `mv` into place; reuse if present+verified.
+  - `incusTransport`: Connection transport over the REST exec websockets (no CLI).
+  - `incusCliCommand`: argv for `incus exec --force-noninteractive --user --group --cwd --env … --`.
+  - `createEnvOps(env)`: ExecutionEnv → pi's Read/Write/Edit/Bash Operations.
+- `index.ts`: `PI_INCUS_BACKEND=pi-env` selects it (lazy import, so REST users need no pi-env);
+  lifecycle (start/readiness/snapshots/devbox/deploy) stays on REST. Deploy is re-checked at every
+  daemon start (after a restore the binary can be gone) — added after thinking about restore.
+- `test/incus-cli-shim.ts`: stand-in `incus exec` (non-interactive) over the mock, for the CLI path.
+
+### Results
+- Baseline: upstream conformance over a plain pipe with my release build: 58/58.
+- **pi-env's own conformance suite over Incus: 29/29 via the in-process REST transport and 29/29 via
+  the `incus exec` CLI path** (watch/inotify, timeout vs abort, readers, listFiles…).
+- pi tools on pi-env as uid 1000 (`test/pienv-ops.test.ts`): 10/10, incl. deploy reuse, genuine
+  EACCES from the guest kernel, no host env leak, connection close kills commands, recovery
+  after daemon death + binary deletion (redeploy).
+- e2e (session + codemode) with `PI_INCUS_BACKEND=pi-env`: 4/4; negative control with a missing
+  daemon fails exactly the 2 tests that route tools through the extension.
+- Speed vs REST on the same mock (ms/op, sequential): read 4 KiB 0.98→0.56, write 0.46→0.16,
+  bash `true` 4.37→1.85; REST needs 4 / 2 / 6 HTTP exchanges per op, pi-env 0 new requests.
+  Real VMs route both through incus-agent over vsock, so absolute numbers will differ; the
+  round-trip count is the transferable part.
+
+### Mistake caught
+- My first "setsid child escapes" test failed because `/bin/sh` is dash, which lacks `exec -a`, so the
+  escaping process never started — and the earlier REST "sweep catches setsid" test had passed
+  vacuously for the same reason. Switched both to `bash -c`; now pi-env lets the setsid'd child live
+  (as documented in daemon/src/sys/unix.rs `kill_tree`) and the REST sweep kills it.
+
+### Real-Incus checks from source (cmd/incus/exec.go, exec_unix.go, cmd/incus-agent/exec.go)
+- `-T/--force-noninteractive` or non-tty stdin → non-interactive; stdin streamed; EOF sent.
+- CLI forwards SIGTERM/SIGINT/SIGHUP to the program via the control socket → pi-env's
+  `spawnTransport.close()` (stdin end + SIGTERM) shuts the daemon down cleanly through the CLI.
+- incus-agent non-interactive exec uses plain pipes for VMs (same path as the mock).

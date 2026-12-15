@@ -21,6 +21,10 @@
  *   PI_INCUS_SNAPSHOT_ON_START         take a "pi-<timestamp>" snapshot   (default 0)
  *   PI_INCUS_DEVBOX                    auto | off: load devbox env when devbox.json exists (default auto)
  *   PI_INCUS_ENV                       extra guest env, "K=V,K2=V2"
+ *   PI_INCUS_BACKEND                   rest | pi-env                       (default rest)
+ *                                      pi-env: deploy pi's own daemon (packages/env) into the guest and
+ *                                      run every operation over one long-lived Incus exec (see pi-env-incus.ts)
+ *   PI_INCUS_PI_ENV_DAEMON             local pi-env binary to deploy       (default: the one @earendil-works/pi-env ships)
  *
  * The other built-in tools (grep/find/ls) are not active by default in pi; if enabled they still
  * run on the host. They can be routed the same way (see the upstream gondolin example).
@@ -37,6 +41,7 @@ import {
 	createIncusReadOps,
 	createIncusWriteOps,
 	type IncusTarget,
+	toGuestPath,
 } from "./incus-ops.ts";
 
 const STATUS_KEY = "incus";
@@ -78,6 +83,42 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	let target: IncusTarget | undefined;
+	type ToolOps = {
+		read: ReturnType<typeof createIncusReadOps>;
+		write: ReturnType<typeof createIncusWriteOps>;
+		edit: ReturnType<typeof createIncusEditOps>;
+		bash: ReturnType<typeof createIncusBashOps>;
+	};
+	/** Operations of the active backend; REST ones unless PI_INCUS_BACKEND=pi-env. */
+	let backend: { ops: ToolOps; name: string; close: () => Promise<void> } | undefined;
+	const ops = (t: IncusTarget): ToolOps =>
+		backend?.ops ?? {
+			read: createIncusReadOps(t),
+			write: createIncusWriteOps(t),
+			edit: createIncusEditOps(t),
+			bash: createIncusBashOps(t),
+		};
+
+	/** Deploy pi-env into the guest and connect to it over the Incus exec API. Loaded only when asked for. */
+	async function connectPiEnv(t: IncusTarget): Promise<NonNullable<typeof backend>> {
+		const piEnv = await import("@earendil-works/pi-env");
+		const { createEnvOps, deployPiEnv, incusTransport } = await import("./pi-env-incus.ts");
+		const binaryFor = (arch: string) =>
+			process.env.PI_INCUS_PI_ENV_DAEMON ||
+			piEnv.packagedDaemon({ platform: "linux", arch: arch === "aarch64" ? "arm64" : "x64" });
+		// Check (and if needed redo) the deploy at every daemon start, like pi-env's own ssh connector: after
+		// a lost connection, e.g. an /incus-restore to a snapshot older than the deploy, the binary may be gone.
+		const deploy = () => deployPiEnv(t.client, t.instance, binaryFor, t);
+		await deploy(); // fail early, at session start
+		const account = { uid: t.uid, gid: t.gid, home: t.home, environment: baseEnvironment(t) };
+		const connection = new piEnv.Connection({ transport: incusTransport(t.client, t.instance, deploy, account) });
+		const env = new piEnv.RemoteExecutionEnv({ connection, id: `pi-incus:${t.instance}`, cwd: t.guestCwd });
+		const envOps = createEnvOps(env, {
+			toGuest: (p) => toGuestPath(t, p),
+			forwardEnv: (k) => /^PI_(SESSION_ID|SESSION_FILE|PROVIDER|MODEL|REASONING_LEVEL)$/.test(k),
+		});
+		return { ops: envOps, name: "pi-env", close: () => connection.close() };
+	}
 	let ready: Promise<IncusTarget> | undefined;
 	let devboxEnvFile: string | undefined; // guest path of cached `devbox shellenv` output
 	let devboxRefresh: Promise<void> | undefined;
@@ -157,6 +198,10 @@ export default function (pi: ExtensionAPI) {
 		// Make sure the working directory exists and belongs to the agent.
 		await client.mkdirp(cfg.instance, cfg.guestCwd, { uid: cfg.uid, gid: cfg.gid });
 
+		if (process.env.PI_INCUS_BACKEND === "pi-env") {
+			status(`deploying pi-env to ${cfg.instance}`);
+			backend = await connectPiEnv(t);
+		}
 		target = t;
 		status(`${cfg.instance}:${cfg.guestCwd} (${inst.type})`);
 		ctx?.ui.notify(`Incus: tools run in ${inst.type} "${cfg.instance}" at ${cfg.guestCwd} as ${cfg.user}`, "info");
@@ -216,7 +261,7 @@ export default function (pi: ExtensionAPI) {
 		const t = await ensure(ctx);
 		if (devboxRefresh) await devboxRefresh.catch(() => {});
 		return createBashTool(t.guestCwd, {
-			operations: createIncusBashOps(t),
+			operations: ops(t).bash,
 			commandPrefix: commandPrefix(),
 			// PI_* session variables are still forwarded by the ops layer, nothing else from the host.
 			exposeSessionEnvironment: true,
@@ -229,21 +274,21 @@ export default function (pi: ExtensionAPI) {
 		...templates.read,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const t = await ensure(ctx);
-			return createReadTool(t.guestCwd, { operations: createIncusReadOps(t) }).execute(id, params, signal, onUpdate);
+			return createReadTool(t.guestCwd, { operations: ops(t).read }).execute(id, params, signal, onUpdate);
 		},
 	});
 	pi.registerTool({
 		...templates.write,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const t = await ensure(ctx);
-			return createWriteTool(t.guestCwd, { operations: createIncusWriteOps(t) }).execute(id, params, signal, onUpdate);
+			return createWriteTool(t.guestCwd, { operations: ops(t).write }).execute(id, params, signal, onUpdate);
 		},
 	});
 	pi.registerTool({
 		...templates.edit,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const t = await ensure(ctx);
-			return createEditTool(t.guestCwd, { operations: createIncusEditOps(t) }).execute(id, params, signal, onUpdate);
+			return createEditTool(t.guestCwd, { operations: ops(t).edit }).execute(id, params, signal, onUpdate);
 		},
 	});
 	pi.registerTool({
@@ -256,7 +301,7 @@ export default function (pi: ExtensionAPI) {
 	// The user's own `!cmd` also runs in the VM.
 	pi.on("user_bash", async (_event, ctx) => {
 		const t = await ensure(ctx);
-		return { operations: createIncusBashOps(t) };
+		return { operations: ops(t).bash };
 	});
 
 	// Re-run devbox setup when the agent changes devbox.json.
@@ -279,6 +324,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		await backend?.close().catch(() => {});
+		backend = undefined;
 		target?.client.close();
 		target = undefined;
 		ready = undefined;
@@ -313,6 +360,7 @@ export default function (pi: ExtensionAPI) {
 					`Endpoint: ${t.client.endpoint}  project: ${t.client.project}`,
 					`Guest cwd: ${t.guestCwd}  user: ${t.user} (${t.uid}:${t.gid})  shell: ${t.shell}`,
 					`Devbox env: ${devboxEnvFile ?? "none"}`,
+					`Backend: ${backend?.name ?? "rest"}`,
 				].join("\n"),
 				"info",
 			);
