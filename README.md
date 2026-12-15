@@ -1,11 +1,12 @@
 # pi coding agent → tools inside an Incus VM
 
-**Question:** can the four core tools of the [pi coding agent](https://github.com/badlogic/pi-mono)
+**Question:** can the four core tools of the [pi coding agent](https://github.com/earendil-works/pi)
 (`@earendil-works/pi-coding-agent`): `read`, `write`, `edit` and `bash`, be replaced with versions
 that use the **Incus API** to act inside a virtual machine instead of on the host running the agent?
 And what does that VM need?
 
-**Answer: yes, cleanly, without forking pi.** This folder contains a working pi extension
+**Answer: yes, cleanly, without forking pi.** And it is **not** obviated by pi's code mode
+(see [below](#is-this-obviated-by-pis-code-mode)). This folder contains a working pi extension
 (`extension/`) that does it via the Incus REST API, a mock incusd for testing, the tests, and VM
 provisioning files plus a detailed requirements document (`REQUIREMENTS.md`).
 
@@ -44,7 +45,8 @@ vm/
 test/
   mock-incus.ts     A stand-in incusd speaking the same protocol (for machines without KVM).
   ops.test.ts       20 tests: pi's real tools against the mock.
-  e2e-session.test.ts + run-e2e.sh   A full pi AgentSession with a scripted model, run inside pi-mono's harness.
+  e2e-session.test.ts + run-e2e.sh   A full pi AgentSession with a scripted model, run inside pi's harness.
+  e2e-codemode.test.ts               The same code-mode script with and without the extension.
 REQUIREMENTS.md     Detailed host/VM/network/security/config-management requirements, with devbox.
 notes.md            Running lab notes.
 ```
@@ -84,7 +86,10 @@ means EOF, and writing to the stdout socket kills the command. These are summari
 
 ## Results
 
-Verification was done against **pi 1.10.0** (pi-mono `1b82f0a`) with Node 22.
+Verification was done against **pi 1.10.0** with Node 22. Everything was first built against the
+`badlogic/pi-mono` clone (`1b82f0a`), then re-run against
+[earendil-works/pi](https://github.com/earendil-works/pi) `84ae711`, where the four tool source files
+are byte-identical. The final results below are from earendil-works/pi.
 
 - **`node --test test/ops.test.ts` passed 20/20.** pi's real tool implementations ran over the
   Incus-backed operations. Covered: nested writes owned by uid 1000; reads with offset/limit;
@@ -92,7 +97,8 @@ Verification was done against **pi 1.10.0** (pi-mono `1b82f0a`) with Node 22.
   keep the file mode; EACCES on a root-owned file; bash running in the guest cwd as uid 1000 with
   **no host environment leak**; non-zero exits; stdin EOF; streamed updates; timeout and abort; output
   truncation; snapshots.
-- **The e2e run passed 2/2.** pi's own extension loader loads the folder and registers exactly
+- **The code-mode e2e run passed 2/2** (see the next section).
+- **The session e2e run passed 2/2.** pi's own extension loader loads the folder and registers exactly
   `bash/edit/read/write` plus the 4 commands. A full `AgentSession` with a scripted model doing
   write → edit → read → bash left the file in the guest tree (owned by 1000) and **nothing in the
   host cwd**. The prompt's `<cwd>` was the guest path, with no trace of the host path. The stopped
@@ -100,6 +106,49 @@ Verification was done against **pi 1.10.0** (pi-mono `1b82f0a`) with Node 22.
 - **`tsc --noEmit` is clean** against pi's types.
 - A control experiment showed that without the `/proc` sweep, background children survive a
   killed command, so the sweep is necessary and the timeout test really exercises it.
+
+## Is this obviated by pi's code mode?
+
+**No. They solve different problems and work together.**
+
+Code mode (`packages/coding-agent/src/extensions/codemode`, `docs/codemode.md`) adds one tool,
+`codemode`, whose JavaScript runs in a **QuickJS VM in a worker thread on the host**. That VM has no
+Node APIs, filesystem, network or timers. A script reaches the outside world *only* through
+`tools.<name>()` (plus `models.*` for classifiers and image models). Those calls go through
+`ctx.executeTool`, the session's normal tool pipeline, so they run **whatever `read`/`write`/`edit`/
+`bash` the session has registered**. Code mode's purpose is orchestration and saving context: parallel
+calls, filtering large outputs, and only the script's output reaching the model. Isolation isn't one
+of its goals. Its `codemode.mode: "only"` setting hides the direct tools from the model, but scripts
+still call the same tools.
+
+`test/e2e-codemode.test.ts` runs the same script twice. The script probes its sandbox, then calls
+`tools.write` and `tools.bash`:
+
+| | Sandbox globals (`require`, `process`, `fetch`, `setTimeout`) | File written to | `bash` cwd / uid | Host secret visible to `bash` |
+|---|---|---|---|---|
+| Code mode only | all `undefined` | **host** cwd | host cwd / **0** | **`leak-me`** |
+| Code mode + pi-incus | all `undefined` | guest `/workspace`, owned by 1000 | guest / 1000 | `unset` |
+
+So code mode sandboxes the *glue code*, while this project sandboxes the *side effects*. Combined:
+- **Code-mode scripts are confined to the VM automatically.** No extra work is needed, and `bash`'s
+  structured result (`exit_code`, `output`, …) still reaches scripts, because the override reuses the
+  built-in tool definition and its `outputSchema`.
+- **Code mode reduces the cost of the VM.** Every Incus call is a round trip, and a script that
+  batches many reads or commands with `Promise.all` in one model turn absorbs that latency far better
+  than one tool call per model turn.
+
+Code mode can't replace this project in other ways either:
+- **Scripts can't reach Incus themselves.** They have no network, so Incus would still have to be
+  exposed as a tool (an MCP server or a custom tool). That is the same work, minus pi's read/edit
+  semantics, and host `bash` would remain available unless separately removed.
+- **QuickJS isn't a usable sandbox on its own.** An agent restricted to code mode *without* a shell
+  tool can't compile code or run tests.
+
+A related finding: `packages/env` (`pi-env`) is pi's own remote-execution layer. It pairs a Rust
+daemon with a stdin/stdout protocol and is used by the experimental **Durable** harness, not by the
+`pi` CLI. Its `Connection` accepts any launch command, so
+`incus exec <vm> -- <pi-env path>` could serve as the transport for a Durable-based agent. That's worth
+revisiting if Durable becomes the main harness.
 
 ### Six bugs found by testing (fixed)
 
@@ -144,7 +193,7 @@ Verification was done against **pi 1.10.0** (pi-mono `1b82f0a`) with Node 22.
 ## Reproducing the tests
 
 ```sh
-git clone --depth 1 https://github.com/badlogic/pi-mono && (cd pi-mono && npm ci && npm run build)
+git clone --depth 1 https://github.com/earendil-works/pi pi-mono && (cd pi-mono && npm ci && npm run build)
 # give this folder a node_modules that resolves the built pi packages and ws
 mkdir -p node_modules/@earendil-works
 ln -s $PWD/pi-mono/packages/coding-agent node_modules/@earendil-works/pi-coding-agent

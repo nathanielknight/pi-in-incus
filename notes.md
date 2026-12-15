@@ -112,3 +112,45 @@
   restricted.networks.access, restricted.virtual-machines.lowlevel, limits.disk,
   security.acls.default.egress.action, security.{mac,ipv4,ipv6}_filtering, security.port_isolation,
   snapshots.{schedule,expiry,pattern}, cloud-init.user-data.
+
+## 2026-12-15 (later): canonical repo + codemode assessment
+
+- The user pointed to **https://github.com/earendil-works/pi** as the current home. Cloned at
+  `84ae711` (still v1.10.0 + Unreleased changes). `badlogic/pi-mono` was the same codebase a few hours
+  older (CHANGELOG links already point at earendil-works/pi). `core/tools/{read,write,edit,bash,index}.ts`
+  are byte-identical between the two, so the extension applies unchanged.
+- Re-ran everything against earendil-works/pi: tsc clean, ops 20/20, e2e 4/4 (2 old + 2 new codemode).
+
+### Is this obviated by codemode?
+Read `packages/coding-agent/docs/codemode.md` and `src/extensions/codemode/{tool,execute,index}.ts`.
+- codemode = one tool (`codemode`, args `{code}`) whose JS runs in **QuickJS in a worker thread on
+  the host**, 256 MB, no Node APIs / fs / network / timers. The world is reached *only* via
+  `tools.<name>()` (and `models.*` for classifiers/image models).
+- `tools.<name>()` → `ctx.executeTool(name, args)` → the session's normal tool pipeline (validation,
+  tool_call/tool_result hooks, permissions). So nested calls use **whatever `read/write/edit/bash` the
+  session has registered** — the host ones by default, ours when pi-incus is loaded.
+- Purpose is orchestration/context economy (parallel calls, filtering big outputs, only script output
+  reaches the model), not isolation. `codemode.mode: "only"` hides direct tools from the model but
+  scripts still call the same tools.
+- Experiment (`test/e2e-codemode.test.ts`), identical script both times:
+  - codemode only → sandbox globals `require/process/fetch/setTimeout` all `undefined`, BUT
+    `tools.write` created the file in the host cwd, `tools.bash` ran as host uid 0 in the host cwd and
+    printed `secret=leak-me` from the host env.
+  - codemode + pi-incus → file in the guest tree owned by 1000, bash `pwd`=guest workspace, uid 1000,
+    `secret=unset`; bash's structured result (`exit_code`, `output`) still reaches the script because
+    the override reuses the built-in definition's `outputSchema`.
+- Verdict: **not obviated; orthogonal and complementary.** codemode sandboxes the *glue code*, the
+  Incus tools sandbox the *side effects*. Bonus: codemode's `Promise.all` batching amortises the extra
+  per-call latency of VM round trips.
+- Could codemode replace it another way? Scripts can't reach the Incus API (no network), so an
+  Incus-in-codemode design would still need a tool exposing Incus (MCP server or custom tool) —
+  i.e. the same work, but without pi's read/edit semantics and with host bash still available unless
+  removed. A model limited to codemode with *no* shell tool can't build/test code at all (QuickJS
+  can't run compilers), so "QuickJS as the sandbox" isn't a substitute either.
+
+### Also found: `packages/env` (pi-env)
+- Rust daemon + framed stdin/stdout protocol + `RemoteExecutionEnv`, for the experimental **Durable**
+  harness's `ExecutionEnv` (not used by the coding-agent CLI). `Connection({ command })` accepts any
+  launcher command, so `["incus","exec",vm,"--",<pi-env path>]` would be a plausible transport for a
+  Durable-based agent — an alternative to the REST client here, worth evaluating if Durable becomes
+  the main harness.
