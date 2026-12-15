@@ -3,11 +3,13 @@
 	"private": true,
 	"version": "0.1.0",
 	"type": "module",
-	"description": "Run pi's read/write/edit/bash tools inside an Incus VM via the Incus REST API (optionally through pi-env)",
+	"description": "Run pi's read/write/edit/bash tools inside an Incus VM via the Incus REST API",
+	"scripts": {
+		"setup": "node setup.ts"
+	},
+	"files": ["*.ts", "cloud-init.yaml"],
 	"pi": {
-		"extensions": [
-			"./index.ts"
-		]
+		"extensions": ["./index.ts"]
 	},
 	"dependencies": {
 		"ws": "^8.18.0"
@@ -17,10 +19,5 @@
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": ">=1.10.0"
-	},
-	"optionalDependencies": {
-		"@earendil-works/pi-env": ">=1.10.0",
-		"@earendil-works/chord": ">=1.10.0",
-		"@earendil-works/pi-durable": ">=1.10.0"
 	}
 }

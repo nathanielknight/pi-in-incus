@@ -7,8 +7,9 @@ And what does that VM need?
 
 **Answer: yes, cleanly, without forking pi.** And it is **not** obviated by pi's code mode
 (see [below](#is-this-obviated-by-pis-code-mode)). This folder contains a working pi extension
-(`extension/`) that does it via the Incus REST API, a mock incusd for testing, the tests, and VM
-provisioning files plus a detailed requirements document (`REQUIREMENTS.md`).
+(`extension/`) that does it via the Incus REST API, a setup command that checks the host and
+provisions the VM (`/incus-setup` inside pi, or `node extension/setup.ts`), a mock incusd for
+testing, the tests, and a detailed requirements document (`REQUIREMENTS.md`).
 
 ## How pi makes this possible
 
@@ -34,24 +35,22 @@ extension/
   incus-client.ts   Incus REST client: unix socket or HTTPS + client cert, files API, exec over websockets,
                     operations, instance state, snapshots. Depends on Node built-ins + `ws`.
   incus-ops.ts      The four *Operations on top of the client, plus host↔guest path mapping.
-  pi-env-incus.ts   Alternative backend: pi's own pi-env daemon deployed into the guest and reached over
-                    an Incus exec (in-process REST transport or the `incus exec` CLI), adapted to pi's ops.
+  setup.ts          Host checks + idempotent provisioning (project, egress ACL, profile, VM, readiness,
+                    clean-base snapshot) over the REST API. No pi dependency; also a CLI.
+  cloud-init.yaml   Guest provisioning: agent user (1000), /workspace, base packages, multi-user Nix, devbox.
   index.ts          The pi extension: overrides read/write/edit/bash, routes `!cmd` too, rewrites
-                    the system prompt's <cwd>, handles autostart/readiness/devbox; adds /incus,
-                    /incus-snapshot, /incus-restore and /devbox-refresh.
+                    the system prompt's <cwd>, handles autostart/readiness/devbox; adds /incus-setup,
+                    /incus, /incus-snapshot, /incus-restore and /devbox-refresh.
   package.json      Declares the extension for `pi -e <dir>` / pi packages.
 vm/
-  setup-host.sh     Restricted project, egress ACL, profile, VM launch, readiness wait, base snapshot.
-  cloud-init.yaml   agent user (1000), /workspace, base packages, multi-user Nix, devbox.
   devbox.json       Example per-project toolchain.
 test/
   mock-incus.ts     A stand-in incusd speaking the same protocol (for machines without KVM).
   ops.test.ts       20 tests: pi's real tools against the mock.
-  e2e-session.test.ts + run-e2e.sh   A full pi AgentSession with a scripted model, run inside pi's harness.
+  setup.test.ts     8 tests: host checks, provisioning, idempotency, --share, timeouts, the CLI.
+  e2e-session.test.ts + run-e2e.sh   A full pi AgentSession with a scripted model, run inside pi's
+                                     harness, including /incus-setup on a host with no VM yet.
   e2e-codemode.test.ts               The same code-mode script with and without the extension.
-  pienv-conformance.test.ts + run-pienv.sh   pi-env's own conformance suite over both Incus transports.
-  pienv-ops.test.ts                  pi's tools on the pi-env backend, recovery, REST-vs-pi-env benchmark.
-  incus-cli-shim.ts                  Stand-in `incus exec -T` (for hosts without Incus).
 REQUIREMENTS.md     Detailed host/VM/network/security/config-management requirements, with devbox.
 notes.md            Running lab notes.
 ```
@@ -59,21 +58,73 @@ notes.md            Running lab notes.
 ### Usage
 
 ```sh
-# once, on a KVM-capable host with Incus ≥ 6.0
-./vm/setup-host.sh pi-sandbox                    # VM-local workspace (recommended)
-./vm/setup-host.sh pi-sandbox ~/code/myproject   # or share a host directory at /workspace
+cd extension && npm install && cd ..
+
+# once, on a KVM-capable host with Incus ≥ 6.0: check, then create (either from the shell...)
+node extension/setup.ts check
+node extension/setup.ts create                              # VM-local workspace (recommended)
+node extension/setup.ts create --share ~/code/myproject     # or share a host directory at /workspace
+# ...or from inside pi:  pi -e ./extension, then  /incus-setup check  and  /incus-setup
 
 # then
-cd extension && npm install && cd ..
 PI_INCUS_PROJECT=pi-agents pi -e ./extension --incus pi-sandbox
 ```
 
 Configuration is through environment variables, documented at the top of `extension/index.ts`:
 `PI_INCUS_ENDPOINT` (unix socket or `https://…`), `PI_INCUS_PROJECT`, `PI_INCUS_TLS_*`,
 `PI_INCUS_WORKDIR` (`/workspace`), `PI_INCUS_USER/UID/GID/HOME` (`agent`/1000/1000),
-`PI_INCUS_AUTOSTART`, `PI_INCUS_SNAPSHOT_ON_START`, `PI_INCUS_DEVBOX` (`auto`|`off`), `PI_INCUS_ENV`,
-`PI_INCUS_BACKEND` (`rest`|`pi-env`) and `PI_INCUS_PI_ENV_DAEMON` (see
-[the pi-env evaluation](#evaluation-pi-env-over-incus-exec)).
+`PI_INCUS_AUTOSTART`, `PI_INCUS_SNAPSHOT_ON_START`, `PI_INCUS_DEVBOX` (`auto`|`off`) and `PI_INCUS_ENV`.
+With no instance configured the extension **fails closed**: the four tools refuse to run (they
+never fall back to the host) and the error points at `/incus-setup`.
+
+## The setup command
+
+`extension/setup.ts` replaces the earlier `vm/setup-host.sh`. It talks to the same REST API as the
+tools rather than shelling out to the `incus` CLI, so it works over a remote HTTPS endpoint, needs
+no extra binary, and is testable against the mock. It has no pi dependency, so it can run before
+pi is installed. There are two front ends:
+
+- **`/incus-setup [check] [name] [--share DIR] [--project P] …`** inside pi. It runs the checks,
+  shows the report, asks for confirmation (listing what will be created), provisions while
+  reporting progress in the status line, then **switches the running session to the new VM** and
+  prints the variables for later sessions.
+- **`node extension/setup.ts check|create …`** from a shell. `check` exits 1 if a check failed.
+
+**Checks** (`check`, and the first step of `create`; read-only):
+
+| Check | Fails when | Remedy shown |
+|---|---|---|
+| connection | no socket / connection refused; socket permission denied; HTTPS client not trusted | install Incus / `incus admin init` / set `PI_INCUS_ENDPOINT`; join `incus-admin`; `incus config trust add` |
+| version | server < 6.0 (the LTS) | |
+| api extensions | any of `instances`, `projects`, `network_acl`, `instance_file_head`, `container_exec_user_group_cwd`, `container_exec_signal_handling` missing | |
+| virtual machines | `environment.driver` has no `qemu` | needs `/dev/kvm` and a VM-capable build |
+| firewall | not nftables (bridge ACLs need it) | |
+| storage pool | no pool (fail); under 50 GiB free (warning) | `incus admin init` |
+| network | `incusbr0` (or `--network`) missing or not a managed bridge | |
+| share | `--share` is not a directory; otherwise a warning that it is agent-writable and not snapshotted | |
+
+It also reports which of the project, ACL, profile and instance already exist.
+
+**Create** makes only what is missing, so re-running it is safe. Existing objects are left alone,
+except for the single change `--share` needs on an existing project (allow that path) or instance
+(add the device):
+
+1. Project `pi-agents`: restricted, VM low-level options blocked, NICs on the one bridge only,
+   pool-backed disks only (or exactly the shared path), snapshots allowed (restricted projects
+   block them by default), and limits on instances, CPU, memory and disk.
+2. ACL `pi-egress`, in the default project: reject RFC 1918, link-local/metadata and CGNAT ranges;
+   allow DNS, HTTP(S) and SSH.
+3. Profile `pi-agent`: 4 CPU, 8 GiB, 40 GiB root, secure boot, hourly snapshots with 1 day expiry,
+   a NIC with the ACL, default-reject and MAC/IP filtering plus port isolation, and
+   `extension/cloud-init.yaml` as user-data.
+4. VM `pi-sandbox`, from `images:ubuntu/24.04/cloud` (simplestreams pull), with the optional
+   `/workspace` share; then it is started.
+5. Wait for `incus-agent`, then for cloud-init's ready marker (30 min limit; on timeout it shows
+   `cloud-init status --long`), then take the `clean-base` snapshot. A half-provisioned VM is never
+   snapshotted.
+
+`--cloud-init FILE --ready-marker PATH` substitute your own provisioning. `--pool`, `--network` and
+`--image` cover hosts that differ from the defaults.
 
 ## How each tool maps to the Incus API
 
@@ -104,9 +155,18 @@ are byte-identical. The final results below are from earendil-works/pi.
   keep the file mode; EACCES on a root-owned file; bash running in the guest cwd as uid 1000 with
   **no host environment leak**; non-zero exits; stdin EOF; streamed updates; timeout and abort; output
   truncation; snapshots.
-- **The code-mode e2e run passed 2/2** (see the next section).
-- **The session e2e run passed 2/2.** pi's own extension loader loads the folder and registers exactly
-  `bash/edit/read/write` plus the 4 commands. A full `AgentSession` with a scripted model doing
+- **`node --test test/setup.test.ts` passed 8/8.** Covered: a healthy host; every failing check
+  (missing socket, untrusted client, version, missing API extension, no QEMU, xtables, missing
+  bridge, low disk); full provisioning with the exact project, ACL, profile and instance bodies; the
+  snapshot taken only after the ready marker; a second run creating and posting nothing;
+  `--share` against existing objects; refusing a container under the VM's name; cloud-init timeout;
+  and the CLI's output and exit codes.
+- **The code-mode e2e run passed 2/2** (see below).
+- **The session e2e run passed 3/3.** The third test starts with no VM: the extension refuses to run
+  and points at `/incus-setup`; the command checks, asks, creates and snapshots the VM, and the
+  session's next `bash` call runs in it, as uid 1000, in the `pi-agents` project.
+  In the first two, pi's own extension loader loads the folder and registers exactly
+  `bash/edit/read/write` plus the 5 commands. A full `AgentSession` with a scripted model doing
   write → edit → read → bash left the file in the guest tree (owned by 1000) and **nothing in the
   host cwd**. The prompt's `<cwd>` was the guest path, with no trace of the host path. The stopped
   VM was autostarted, a snapshot was taken, and the devbox environment reached the bash command.
@@ -151,68 +211,16 @@ Code mode can't replace this project in other ways either:
 - **QuickJS isn't a usable sandbox on its own.** An agent restricted to code mode *without* a shell
   tool can't compile code or run tests.
 
-A related finding, `packages/env` (`pi-env`), is evaluated [below](#evaluation-pi-env-over-incus-exec): it works over an Incus exec and is now an optional backend.
+## Considered and dropped: pi-env
 
-## Evaluation: pi-env over `incus exec`
+pi's in-progress `packages/env` (a remote-execution daemon plus client) was also evaluated as a
+transport, by running the daemon in the VM over an Incus exec. It worked and passed its own
+conformance suite. It was **removed** anyway: it added a few hundred lines plus a Rust daemon to
+deploy per guest architecture, and its `ExecutionEnv` interface comes from an experimental package.
+This project stays with the replace-the-tools model on Incus's stable REST API. The evaluation is
+recorded in `notes.md` and in this folder's git history.
 
-`packages/env` (pi-env) is pi's own remote-execution layer: a Rust daemon that speaks a framed
-protocol on stdin/stdout, plus `RemoteExecutionEnv`, the client implementing Durable's `ExecutionEnv`.
-Its `Connection` takes either a launch `command` or an arbitrary byte-stream `transport`, so the daemon
-can run inside the VM and be reached through an Incus exec. Both ways were built and tested:
-
-- **In-process transport (recommended):** the daemon's stdin/stdout are the websockets of one
-  long-lived Incus REST exec (`IncusClient.openExec`). It needs no `incus` binary and uses the same
-  unix-socket or restricted-TLS credentials as the lifecycle calls.
-- **CLI command:** `incus exec --force-noninteractive --user 1000 … <vm> -- <daemon>`, with
-  `serve --token` appended by pi-env. From the Incus source: piped stdin runs non-interactively, EOF
-  is forwarded, and SIGTERM/SIGINT/SIGHUP are forwarded to the program, so pi-env's shutdown (stdin
-  EOF, then SIGTERM) works through the CLI.
-
-The daemon is deployed the way pi-env's ssh connector does it, but through the files API. The client
-checks the guest's architecture, uploads the binary to `~/.local/share/pi/tools/pi-env-<sha256>`
-under a temporary name, verifies its hash, then renames it into place. The check is redone at every
-daemon start, so a snapshot restore that removes the binary heals itself. Choose the backend with
-`PI_INCUS_BACKEND=pi-env`. Instance lifecycle (autostart, readiness, snapshots, devbox setup) stays
-on the REST client in both modes.
-
-**Results** (mock incusd, daemon built from source with `cargo build --release`):
-
-| Check | Result |
-|---|---|
-| pi-env's own conformance suite (the contract `RemoteExecutionEnv` must meet), in-process transport | **29/29** |
-| The same suite through the `incus exec` CLI path | **29/29** |
-| The same suite over a plain pipe (upstream baseline, same binary) | 58/58 (two suites) |
-| pi's tools on pi-env as uid 1000: deploy and reuse, read/write/edit, guest-kernel EACCES, no host env leak, streaming, timeout, connection close kills commands, redeploy after daemon death | **10/10** |
-| Session and code-mode e2e with `PI_INCUS_BACKEND=pi-env` | **4/4**; a missing-daemon negative control fails exactly the 2 tests that route tools through the extension |
-
-**REST backend vs pi-env backend:**
-
-| | REST (files API + one exec per command) | pi-env over an Incus exec |
-|---|---|---|
-| Requests per operation | 4 HTTP exchanges for a read (access + read), 2 for a write, 6 for a command (POST, 4 websockets, wait) | none new: frames on one stream |
-| Measured on the mock (ms/op) | read 0.98, write 0.46, `bash true` 4.37 | read 0.56, write 0.16, `bash true` 1.85 |
-| Permissions | Files API runs as root in the guest; ownership is set via headers and access is checked client-side from mode bits | Daemon runs as the agent, so the guest kernel enforces everything (ACLs, groups, read-only mounts) |
-| Killing commands | Control-socket signal, plus a `/proc` sweep for an env marker. Linux and `/proc` only, but **also catches `setsid` escapes** | SIGKILL to the command's group and every other group in its session (pidfd-safe); `setsid` escapes. The daemon kills everything when the stream ends or after 30 s of silence |
-| Connection loss | Stateless: each operation stands alone | In-flight requests fail; the next one starts and redeploys a daemon (tested) |
-| Extra capabilities | none | `watch` (inotify), `listFiles`/fuzzy search, PTYs including kept terminals, `process` pipes (e.g. an MCP server in the VM), output windowing on slow links |
-| Durable harness | Would need an adapter | `RemoteExecutionEnv` *is* Durable's `ExecutionEnv`: plug-and-play |
-| Host dependencies | `ws` | + `@earendil-works/pi-env` (with chord and pi-durable), and a daemon binary per guest arch (~7 MB; npm releases ship them, a source checkout needs `cargo`) |
-| Guest dependencies | incus-agent, `/bin/sh`, `/proc` tools | + `uname`, `sha256sum`, `mv`; a writable home for the daemon |
-| Stability risk | Incus's stable REST API, plus my small client | pi-env protocol v1 (versioned, feature flags), but `ExecutionEnv` comes from `pi-durable`, marked experimental ("API changes without notice") |
-
-**Verdict:** pi-env over an Incus exec works and is the better data path. It has fewer round trips,
-the guest kernel enforces permissions, its semantics are conformance-tested upstream and maintained
-by the pi authors, and it brings watching, terminals and process pipes for free. Use the in-process
-transport rather than the CLI. Keep the REST client for lifecycle and deployment; the implemented
-hybrid does exactly that. Two reasons it isn't the default yet:
-- It hasn't run against a real incusd and incus-agent, where exec setup costs more than on the mock.
-  That would widen pi-env's lead, but it is unmeasured.
-- It couples the extension to pi-durable's experimental `ExecutionEnv` types.
-
-If commands that `setsid` away must die too, keep the REST marker sweep as an extra cleanup step on
-timeout. That is cheap to add on top of pi-env.
-
-### Six bugs found by testing (fixed)
+## Bugs found by testing (fixed)
 
 1. pi's bash tool prefers `ctx.cwd` (the host path) over the cwd it was created with, so the
    extension must not forward the host `ctx`.
@@ -232,7 +240,10 @@ timeout. That is cheap to add on top of pi-env.
 - **Not run against a real Incus VM.** This sandbox has no `/dev/kvm` and no systemd. The client is
   tested against a mock written from the incusd source, not against incusd itself. The next step is
   running `ops.test.ts` with `PI_INCUS_ENDPOINT` pointed at a real instance; the tests would need a
-  small adapter, since the mock maps guest paths to host paths.
+  small adapter, since the mock maps guest paths to host paths. The same goes for the setup
+  command: its request bodies follow the Incus API documentation (project, ACL rule, profile and
+  `InstancesPost` fields), but the behaviour of a real server (`PATCH` merge rules, the image
+  download, cloud-init on the real image) is checked only by the mock.
 - **Real devbox + Nix not exercised.** The devbox flags were checked against the real devbox 0.23.1
   binary, but installing Nix in this sandbox failed (a corrupt store file), so the e2e test uses a
   stub `devbox`.
@@ -261,16 +272,6 @@ mkdir -p node_modules/@earendil-works
 ln -s $PWD/pi-mono/packages/coding-agent node_modules/@earendil-works/pi-coding-agent
 ln -s $PWD/pi-mono/packages/ai          node_modules/@earendil-works/pi-ai
 ln -s $PWD/pi-mono/node_modules/ws      node_modules/ws
-ln -s $PWD/pi-mono/packages/env         node_modules/@earendil-works/pi-env     # pi-env backend only
-ln -s $PWD/pi-mono/packages/chord       node_modules/@earendil-works/chord
-ln -s $PWD/pi-mono/packages/durable     node_modules/@earendil-works/pi-durable
-node --test test/ops.test.ts                 # needs root (spawns commands as uid 1000)
+node --test test/ops.test.ts test/setup.test.ts   # needs root (spawns commands as uid 1000)
 PI_MONO=$PWD/pi-mono ./test/run-e2e.sh
-
-# pi-env backend: build the daemon, then
-(cd pi-mono/packages/env/daemon && cargo build --release --locked)
-export PI_ENV_DAEMON=$PWD/pi-mono/packages/env/daemon/target/release/pi-env
-node --test test/pienv-ops.test.ts
-PI_MONO=$PWD/pi-mono ./test/run-pienv.sh
-PI_INCUS_BACKEND=pi-env PI_INCUS_PI_ENV_DAEMON=$PI_ENV_DAEMON PI_MONO=$PWD/pi-mono ./test/run-e2e.sh
 ```

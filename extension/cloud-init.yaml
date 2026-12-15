@@ -1,6 +1,6 @@
 #cloud-config
 # Guest provisioning for a pi agent VM (Ubuntu 24.04 "cloud" image).
-# Applied via the pi-agent profile:  incus profile set pi-agent cloud-init.user-data - < cloud-init.yaml
+# Applied as cloud-init.user-data of the pi-agent profile by setup.ts (`/incus-setup`).
 #
 # Produces: an unprivileged `agent` user (uid/gid 1000) owning /workspace, a base toolchain,
 # multi-user Nix (Determinate installer) and devbox. Project-specific tools come from each
@@ -64,5 +64,5 @@ runcmd:
   - [sh, -c, "curl -fsSL https://get.jetify.com/devbox | bash -s -- -f"]
   # Pre-warm devbox's binary download as the agent user so first use is fast.
   - [su, -l, agent, -c, "devbox version"]
-  # Signal for automation (setup-host.sh waits for this).
+  # Signal for automation (setup.ts waits for this before taking the clean-base snapshot).
   - [touch, /var/lib/pi-agent-ready]

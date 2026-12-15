@@ -29,7 +29,7 @@ recommended secure default) or **MAY** (optional).
 
 ## 3. The project: limiting the blast radius
 
-Put agent VMs in their own **restricted project** (`vm/setup-host.sh` creates `pi-agents`):
+Put agent VMs in their own **restricted project** (`/incus-setup` or `node extension/setup.ts create` creates `pi-agents`; `setup.ts check` verifies the host requirements below):
 
 | Key | Value | Why |
 |---|---|---|
@@ -51,7 +51,7 @@ Put agent VMs in their own **restricted project** (`vm/setup-host.sh` creates `p
 | V1 | `incus-agent` must be running in the guest: **every** files and exec call goes through it. Images from `images:` include it. For custom images, install the agent and its systemd unit, or rely on the `agent:config` drive. | MUST |
 | V2 | The guest needs `/bin/sh`, `/proc`, `tr`, `grep` and `kill`, which the process-tree sweep uses on timeout or abort. It should have `bash`; the extension probes for it and falls back to `sh`. | MUST / SHOULD |
 | V3 | Use a `/cloud` image variant (e.g. `images:ubuntu/24.04/cloud`) so that `cloud-init.user-data` is applied. | SHOULD |
-| V4 | Readiness: a VM reports `Running` long before its agent answers. The extension polls `exec /bin/true` for up to 120 s, and `setup-host.sh` waits for the `/var/lib/pi-agent-ready` marker that cloud-init writes at the end. | MUST (handled) |
+| V4 | Readiness: a VM reports `Running` long before its agent answers. The extension polls `exec /bin/true` for up to 120 s, and the setup command waits for the `/var/lib/pi-agent-ready` marker that cloud-init writes at the end. | MUST (handled) |
 | V5 | `security.secureboot=true` works for Ubuntu. Some other distros need `false`. | MAY |
 | V6 | Size: start with `limits.cpu=4`, `limits.memory=8GiB` and a 40 GiB root disk. Compiling Rust or C++ wants more memory. Nix builds without a binary-cache hit want more of everything. | SHOULD |
 
@@ -105,8 +105,8 @@ different:
 
 | Layer | Contents | Changes | Recommended tool |
 |---|---|---|---|
-| 0. Host/project | Limits, ACLs, profile | Rarely; set by an admin | `setup-host.sh`, or Terraform/OpenTofu with the Incus provider |
-| 1. Base image | OS, agent user, git/curl/build-essential, Nix, devbox | Monthly | **cloud-init** (`vm/cloud-init.yaml`), then optionally `incus publish` a golden image so new VMs skip first-boot installs |
+| 0. Host/project | Limits, ACLs, profile | Rarely; set by an admin | `extension/setup.ts` (`/incus-setup`), or Terraform/OpenTofu with the Incus provider |
+| 1. Base image | OS, agent user, git/curl/build-essential, Nix, devbox | Monthly | **cloud-init** (`extension/cloud-init.yaml`), then optionally `incus publish` a golden image so new VMs skip first-boot installs |
 | 2. Project toolchain | Language runtimes, CLIs, services | Per project, versioned with the code | **devbox** (`devbox.json` + `devbox.lock` in the repo) |
 | 3. Session state | The agent's edits, installed caches | Constantly | Snapshots |
 
@@ -127,7 +127,7 @@ different:
 
 | # | Requirement |
 |---|---|
-| D1 | Nix, preferably **multi-user** (the nix-daemon needs systemd, which a VM has). `vm/cloud-init.yaml` uses the Determinate Systems installer with `--no-confirm`. Devbox can install Nix itself on first use, but doing it at provisioning time makes first use fast and avoids prompts. |
+| D1 | Nix, preferably **multi-user** (the nix-daemon needs systemd, which a VM has). `extension/cloud-init.yaml` uses the Determinate Systems installer with `--no-confirm`. Devbox can install Nix itself on first use, but doing it at provisioning time makes first use fast and avoids prompts. |
 | D2 | The devbox launcher installed non-interactively: `curl -fsSL https://get.jetify.com/devbox \| bash -s -- -f`. Pre-warm it with `devbox version` as the agent user; the launcher downloads the real binary on first run. |
 | D3 | Egress to `cache.nixos.org` (binary cache), `releases.jetify.com`, `get.jetify.com` and `search.devbox.sh` (package version resolution), plus the GitHub hosts that nixpkgs tarballs come from. With N1's "443 anywhere public" rule these all work. Strict per-host allow-lists need these names; Incus ACLs match addresses, not names, so per-host rules need an egress proxy. |
 | D4 | Disk: `/nix/store` holds several GB per toolchain. Use a 40 GiB root, and run `nix-collect-garbage` now and then. |
@@ -152,6 +152,10 @@ command producing `export ...` lines.
 ---
 
 ## 6. Checklist
+
+`node extension/setup.ts check` (or `/incus-setup check`) verifies the host items;
+`create` (or `/incus-setup`) does everything from the project to the clean-base snapshot. The TLS
+certificate and the per-repository devbox files stay manual.
 
 ```
 [ ] /dev/kvm on the host; `incus info` lists virtual-machines

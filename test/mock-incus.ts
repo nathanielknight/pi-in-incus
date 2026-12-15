@@ -24,10 +24,36 @@ interface Op {
 	finish: () => void;
 }
 
+export interface MockInstance {
+	name: string;
+	status: string;
+	type: string;
+	snapshots: string[];
+	restored: string[];
+	/** false until created with POST /1.0/instances. */
+	exists: boolean;
+	devices: Record<string, unknown>;
+	/** Called on every start (e.g. to simulate cloud-init writing its marker). */
+	onStart?: () => void;
+}
+
+/** Host-level state for the setup endpoints (server info, pools, networks, projects, ACLs, profiles). */
+export interface MockHost {
+	server: { auth: string; api_extensions: string[]; environment: Record<string, string> };
+	pools: { name: string; driver: string; space: { used: number; total: number } }[];
+	networks: Record<string, { managed: boolean; type: string }>;
+	projects: Record<string, { name: string; config: Record<string, string> }>;
+	acls: Record<string, Record<string, unknown>>;
+	profiles: Record<string, Record<string, unknown>>;
+	/** JSON bodies of mutating requests, keyed "METHOD path?query". */
+	bodies: { request: string; body: unknown }[];
+}
+
 export interface MockIncus {
 	socketPath: string;
 	requests: string[];
-	instance: { name: string; status: string; type: string; snapshots: string[]; restored: string[] };
+	instance: MockInstance;
+	host: MockHost;
 	close: () => Promise<void>;
 }
 
@@ -46,11 +72,40 @@ function opJson(op: Op) {
 	return { id: op.id, class: "websocket", status: op.status, status_code: op.statusCode, err: op.err, metadata: op.metadata };
 }
 
-export async function startMockIncus(opts: { name?: string; status?: string } = {}): Promise<MockIncus> {
+export async function startMockIncus(opts: { name?: string; status?: string; exists?: boolean } = {}): Promise<MockIncus> {
 	const socketPath = `${fs.mkdtempSync(`${os.tmpdir()}/mock-incus-`)}/unix.socket`;
 	const requests: string[] = [];
 	const ops = new Map<string, Op>();
-	const instance = { name: opts.name ?? "pi-sandbox", status: opts.status ?? "Running", type: "virtual-machine", snapshots: [] as string[], restored: [] as string[] };
+	const instance: MockInstance = {
+		name: opts.name ?? "pi-sandbox",
+		status: opts.status ?? "Running",
+		type: "virtual-machine",
+		snapshots: [],
+		restored: [],
+		exists: opts.exists ?? true,
+		devices: {},
+	};
+	const host: MockHost = {
+		server: {
+			auth: "trusted",
+			api_extensions: ["instances", "projects", "network_acl", "instance_file_head", "container_exec_user_group_cwd", "container_exec_signal_handling"],
+			environment: { driver: "lxc | qemu", firewall: "nftables", server_version: "6.0.4" },
+		},
+		pools: [{ name: "default", driver: "zfs", space: { used: 10 * 1024 ** 3, total: 200 * 1024 ** 3 } }],
+		networks: { incusbr0: { managed: true, type: "bridge" } },
+		projects: { default: { name: "default", config: {} } },
+		acls: {},
+		profiles: {},
+		bodies: [],
+	};
+	const doneOp = () => {
+		const op = newOp();
+		op.status = "Success";
+		op.statusCode = 200;
+		op.finish();
+		ops.set(op.id, op);
+		return { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) };
+	};
 	const execSessions = new Map<string, { secrets: Record<string, string>; conns: Record<string, WebSocket>; start: () => void }>();
 
 	const send = (res: http.ServerResponse, code: number, body: unknown, headers: Record<string, string> = {}) => {
@@ -218,6 +273,63 @@ export async function startMockIncus(opts: { name?: string; status?: string } = 
 		const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent); // ["1.0","instances",name,...]
 		try {
 			if (parts[0] !== "1.0") return notFound(res);
+			const route = `${req.method} ${url.pathname}${url.search}`;
+			const jsonBody = async () => {
+				const body = JSON.parse((await readBody(req)).toString("utf8") || "null");
+				host.bodies.push({ request: route, body });
+				return body;
+			};
+			if (parts.length === 1 && req.method === "GET") return send(res, 200, sync(host.server));
+			if (parts[1] === "storage-pools") {
+				if (!parts[2]) return send(res, 200, sync(host.pools.map(({ name, driver }) => ({ name, driver }))));
+				const pool = host.pools.find((p) => p.name === parts[2]);
+				if (!pool) return notFound(res, "Storage pool not found");
+				if (parts[3] === "resources") return send(res, 200, sync({ space: pool.space }));
+				return send(res, 200, sync({ name: pool.name, driver: pool.driver }));
+			}
+			if (parts[1] === "networks" && parts[2]) {
+				const net = host.networks[parts[2]];
+				return net ? send(res, 200, sync({ name: parts[2], ...net })) : notFound(res, "Network not found");
+			}
+			if (parts[1] === "projects") {
+				if (!parts[2] && req.method === "POST") {
+					const body = await jsonBody();
+					host.projects[body.name] = { name: body.name, config: body.config ?? {} };
+					return send(res, 200, sync({}));
+				}
+				const p = parts[2] ? host.projects[parts[2]] : undefined;
+				if (!p) return notFound(res, "Project not found");
+				if (req.method === "PATCH") {
+					Object.assign(p.config, (await jsonBody()).config ?? {});
+					return send(res, 200, sync({}));
+				}
+				return send(res, 200, sync(p));
+			}
+			if (parts[1] === "network-acls") {
+				if (!parts[2] && req.method === "POST") {
+					const body = await jsonBody();
+					host.acls[body.name] = body;
+					return send(res, 200, sync({}));
+				}
+				const acl = parts[2] ? host.acls[parts[2]] : undefined;
+				return acl ? send(res, 200, sync(acl)) : notFound(res, "Network ACL not found");
+			}
+			if (parts[1] === "profiles") {
+				if (!parts[2] && req.method === "POST") {
+					const body = await jsonBody();
+					host.profiles[body.name] = body;
+					return send(res, 200, sync({}));
+				}
+				const prof = parts[2] ? host.profiles[parts[2]] : undefined;
+				return prof ? send(res, 200, sync(prof)) : notFound(res, "Profile not found");
+			}
+			if (parts[1] === "instances" && !parts[2] && req.method === "POST") {
+				const body = await jsonBody();
+				if (instance.exists) return send(res, 409, errorBody(409, "Instance already exists"));
+				Object.assign(instance, { name: body.name, type: body.type, exists: true, status: "Stopped", devices: body.devices ?? {} });
+				return send(res, 202, doneOp());
+			}
+			if (parts[1] === "instances" && parts[2] && !instance.exists) return notFound(res, "Instance not found");
 			if (parts[1] === "operations" && parts[2]) {
 				const op = ops.get(parts[2]);
 				if (!op) return notFound(res, "Operation not found");
@@ -230,7 +342,13 @@ export async function startMockIncus(opts: { name?: string; status?: string } = 
 			if (parts[1] === "instances" && parts[2]) {
 				if (parts[2] !== instance.name) return notFound(res, "Instance not found");
 				const sub = parts[3];
-				if (!sub && req.method === "GET") return send(res, 200, sync({ name: instance.name, status: instance.status, type: instance.type }));
+				if (!sub && req.method === "GET") {
+					return send(res, 200, sync({ name: instance.name, status: instance.status, type: instance.type, devices: instance.devices }));
+				}
+				if (!sub && req.method === "PATCH") {
+					Object.assign(instance.devices, (await jsonBody()).devices ?? {});
+					return send(res, 202, doneOp());
+				}
 				if (!sub && req.method === "PUT") {
 					const body = JSON.parse((await readBody(req)).toString("utf8")) as { restore?: string };
 					if (body.restore) {
@@ -247,6 +365,7 @@ export async function startMockIncus(opts: { name?: string; status?: string } = 
 				if (sub === "state" && req.method === "PUT") {
 					const body = JSON.parse((await readBody(req)).toString("utf8")) as { action: string };
 					instance.status = body.action === "stop" ? "Stopped" : "Running";
+					if (body.action === "start") instance.onStart?.();
 					const op = newOp();
 					op.status = "Success";
 					op.statusCode = 200;
@@ -299,6 +418,7 @@ export async function startMockIncus(opts: { name?: string; status?: string } = 
 		socketPath,
 		requests,
 		instance,
+		host,
 		close: () =>
 			new Promise<void>((r) => {
 				for (const ws of wss.clients) ws.terminate();

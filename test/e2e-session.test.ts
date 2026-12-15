@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { createHarness, getToolResult } from "./suite/harness.ts";
+import { createHarness, createTestUiContext, getToolResult } from "./suite/harness.ts";
 
 const projectDir = process.env.PI_INCUS_TOOLS_DIR as string;
 const { startMockIncus } = await import(path.join(projectDir, "test/mock-incus.ts"));
@@ -68,7 +68,7 @@ describe("pi + pi-incus extension (mock incusd)", () => {
 		const ext = result.extensions.find((e: { path: string }) => e.path.includes("pi-incus-tools"));
 		expect(ext).toBeDefined();
 		expect([...ext.tools.keys()].sort()).toEqual(["bash", "edit", "read", "write"]);
-		expect([...ext.commands.keys()].sort()).toEqual(["devbox-refresh", "incus", "incus-restore", "incus-snapshot"]);
+		expect([...ext.commands.keys()].sort()).toEqual(["devbox-refresh", "incus", "incus-restore", "incus-setup", "incus-snapshot"]);
 	});
 
 	test("model tool calls run in the guest", async () => {
@@ -121,6 +121,52 @@ describe("pi + pi-incus extension (mock incusd)", () => {
 			expect(mock.instance.snapshots.length).toBe(1);
 		} finally {
 			harness.cleanup();
+		}
+	});
+	test("/incus-setup with no instance configured: checks, creates the VM, switches the session to it", async () => {
+		const fresh = await startMockIncus({ status: "Stopped", exists: false });
+		const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "e2e-ready-")), "ready");
+		fresh.instance.onStart = () => setTimeout(() => fs.writeFileSync(marker, ""), 200);
+		const saved = { ...process.env };
+		delete process.env.PI_INCUS_INSTANCE;
+		delete process.env.PI_INCUS_PROJECT;
+		process.env.PI_INCUS_ENDPOINT = fresh.socketPath;
+		const notes: string[] = [];
+		const confirms: string[] = [];
+		const harness = await createHarness({ extensionFactories: [incusExtension] });
+		try {
+			await harness.session.bindExtensions({
+				uiContext: createTestUiContext({
+					notify: (m: string) => void notes.push(m),
+					confirm: async (title: string, message: string) => {
+						confirms.push(`${title} ${message}`);
+						return true;
+					},
+				}),
+			});
+			// Without a VM the extension fails closed and points at the setup command.
+			expect(notes.join("\n")).toContain("run /incus-setup to create a VM");
+
+			await harness.session.prompt(`/incus-setup --ready-marker ${marker}`);
+			const all = notes.join("\n");
+			expect(all).toContain("✓ virtual machines");
+			expect(confirms[0]).toContain("Create project pi-agents, ACL pi-egress, profile pi-agent, instance pi-sandbox");
+			expect(fresh.instance.exists).toBe(true);
+			expect(fresh.instance.snapshots).toContain("clean-base");
+			expect(all).toContain("PI_INCUS_PROJECT=pi-agents PI_INCUS_INSTANCE=pi-sandbox");
+
+			// The session's tools now run in the new VM, in its project.
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("bash", { command: "id -u" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("who am i");
+			expect(text(getToolResult(harness, "bash"))).toMatch(/^1000$/m);
+			expect(fresh.requests.some((r: string) => r === "POST /1.0/instances/pi-sandbox/exec?project=pi-agents")).toBe(true);
+		} finally {
+			harness.cleanup();
+			process.env = saved;
+			await fresh.close();
 		}
 	});
 });

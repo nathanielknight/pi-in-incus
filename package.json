@@ -1,5 +1,10 @@
 {
-	"name": "pi-incus-tools-workspace",
+	"name": "pi-incus-tools-dev",
 	"private": true,
-	"type": "module"
+	"type": "module",
+	"scripts": {
+		"test": "node --test test/ops.test.ts test/setup.test.ts",
+		"typecheck": "tsc -p tsconfig.json",
+		"setup": "node extension/setup.ts"
+	}
 }

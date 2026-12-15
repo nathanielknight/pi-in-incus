@@ -21,10 +21,6 @@
  *   PI_INCUS_SNAPSHOT_ON_START         take a "pi-<timestamp>" snapshot   (default 0)
  *   PI_INCUS_DEVBOX                    auto | off: load devbox env when devbox.json exists (default auto)
  *   PI_INCUS_ENV                       extra guest env, "K=V,K2=V2"
- *   PI_INCUS_BACKEND                   rest | pi-env                       (default rest)
- *                                      pi-env: deploy pi's own daemon (packages/env) into the guest and
- *                                      run every operation over one long-lived Incus exec (see pi-env-incus.ts)
- *   PI_INCUS_PI_ENV_DAEMON             local pi-env binary to deploy       (default: the one @earendil-works/pi-env ships)
  *
  * The other built-in tools (grep/find/ls) are not active by default in pi; if enabled they still
  * run on the host. They can be routed the same way (see the upstream gondolin example).
@@ -34,6 +30,7 @@ import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { IncusClient } from "./incus-client.ts";
+import { checkHost, connectionFromEnv, createSandbox, defaultSetupOptions, formatChecks, parseSetupArgs, usageHint } from "./setup.ts";
 import {
 	baseEnvironment,
 	createIncusBashOps,
@@ -41,7 +38,6 @@ import {
 	createIncusReadOps,
 	createIncusWriteOps,
 	type IncusTarget,
-	toGuestPath,
 } from "./incus-ops.ts";
 
 const STATUS_KEY = "incus";
@@ -67,8 +63,6 @@ function setStatus(ctx: ExtensionContext | undefined, text: string | undefined, 
 	}
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 export default function (pi: ExtensionAPI) {
 	pi.registerFlag("incus", { description: "Incus instance to run read/write/edit/bash in", type: "string" });
 
@@ -83,58 +77,27 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	let target: IncusTarget | undefined;
-	type ToolOps = {
-		read: ReturnType<typeof createIncusReadOps>;
-		write: ReturnType<typeof createIncusWriteOps>;
-		edit: ReturnType<typeof createIncusEditOps>;
-		bash: ReturnType<typeof createIncusBashOps>;
-	};
-	/** Operations of the active backend; REST ones unless PI_INCUS_BACKEND=pi-env. */
-	let backend: { ops: ToolOps; name: string; close: () => Promise<void> } | undefined;
-	const ops = (t: IncusTarget): ToolOps =>
-		backend?.ops ?? {
-			read: createIncusReadOps(t),
-			write: createIncusWriteOps(t),
-			edit: createIncusEditOps(t),
-			bash: createIncusBashOps(t),
-		};
-
-	/** Deploy pi-env into the guest and connect to it over the Incus exec API. Loaded only when asked for. */
-	async function connectPiEnv(t: IncusTarget): Promise<NonNullable<typeof backend>> {
-		const piEnv = await import("@earendil-works/pi-env");
-		const { createEnvOps, deployPiEnv, incusTransport } = await import("./pi-env-incus.ts");
-		const binaryFor = (arch: string) =>
-			process.env.PI_INCUS_PI_ENV_DAEMON ||
-			piEnv.packagedDaemon({ platform: "linux", arch: arch === "aarch64" ? "arm64" : "x64" });
-		// Check (and if needed redo) the deploy at every daemon start, like pi-env's own ssh connector: after
-		// a lost connection, e.g. an /incus-restore to a snapshot older than the deploy, the binary may be gone.
-		const deploy = () => deployPiEnv(t.client, t.instance, binaryFor, t);
-		await deploy(); // fail early, at session start
-		const account = { uid: t.uid, gid: t.gid, home: t.home, environment: baseEnvironment(t) };
-		const connection = new piEnv.Connection({ transport: incusTransport(t.client, t.instance, deploy, account) });
-		const env = new piEnv.RemoteExecutionEnv({ connection, id: `pi-incus:${t.instance}`, cwd: t.guestCwd });
-		const envOps = createEnvOps(env, {
-			toGuest: (p) => toGuestPath(t, p),
-			forwardEnv: (k) => /^PI_(SESSION_ID|SESSION_FILE|PROVIDER|MODEL|REASONING_LEVEL)$/.test(k),
-		});
-		return { ops: envOps, name: "pi-env", close: () => connection.close() };
-	}
 	let ready: Promise<IncusTarget> | undefined;
 	let devboxEnvFile: string | undefined; // guest path of cached `devbox shellenv` output
 	let devboxRefresh: Promise<void> | undefined;
 	let instanceType = "instance"; // "virtual-machine" or "container"
+	// Set by /incus-setup: the VM it created, used for the rest of this session.
+	let override: { instance: string; project: string } | undefined;
 
 	function config(): Omit<IncusTarget, "client" | "shell"> & { endpoint?: string; project?: string } {
 		const env = process.env;
-		const instance = (pi.getFlag("incus") as string | undefined) || env.PI_INCUS_INSTANCE;
+		const instance = override?.instance || (pi.getFlag("incus") as string | undefined) || env.PI_INCUS_INSTANCE;
 		if (!instance) {
-			throw new Error("pi-incus: no instance configured. Pass --incus <name> or set PI_INCUS_INSTANCE.");
+			// Fail closed: without a VM the tools refuse to run rather than fall back to the host.
+			throw new Error(
+				"pi-incus: no instance configured. Pass --incus <name>, set PI_INCUS_INSTANCE, or run /incus-setup to create a VM.",
+			);
 		}
 		const user = env.PI_INCUS_USER || "agent";
 		return {
 			instance,
 			endpoint: env.PI_INCUS_ENDPOINT,
-			project: env.PI_INCUS_PROJECT,
+			project: override?.project || env.PI_INCUS_PROJECT,
 			guestCwd: env.PI_INCUS_WORKDIR || "/workspace",
 			hostCwd,
 			user,
@@ -145,31 +108,10 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
-	/** Wait until incus-agent in the VM answers exec (a VM is "Running" well before that). */
-	async function waitForAgent(client: IncusClient, instance: string, timeoutMs = 120_000): Promise<void> {
-		const deadline = Date.now() + timeoutMs;
-		let lastError: unknown;
-		while (Date.now() < deadline) {
-			try {
-				if ((await client.execCapture(instance, ["/bin/true"])).exitCode === 0) return;
-			} catch (e) {
-				lastError = e;
-			}
-			await sleep(1000);
-		}
-		throw new Error(`pi-incus: incus-agent in ${instance} did not answer: ${String(lastError)}`);
-	}
-
 	async function connect(ctx?: ExtensionContext): Promise<IncusTarget> {
 		if (ctx?.cwd) hostCwd = ctx.cwd;
 		const cfg = config();
-		const client = new IncusClient({
-			endpoint: cfg.endpoint,
-			project: cfg.project,
-			tlsClientCert: process.env.PI_INCUS_TLS_CERT,
-			tlsClientKey: process.env.PI_INCUS_TLS_KEY,
-			tlsServerCert: process.env.PI_INCUS_TLS_SERVER_CERT,
-		});
+		const client = new IncusClient({ ...connectionFromEnv(), endpoint: cfg.endpoint, project: cfg.project });
 		const status = (s: string) => setStatus(ctx, `Incus: ${s}`);
 
 		status(`connecting to ${cfg.instance}`);
@@ -181,7 +123,7 @@ export default function (pi: ExtensionAPI) {
 			status(`starting ${cfg.instance}`);
 			await client.setState(cfg.instance, "start");
 		}
-		await waitForAgent(client, cfg.instance);
+		await client.waitForAgent(cfg.instance);
 
 		if (truthy(process.env.PI_INCUS_SNAPSHOT_ON_START, false)) {
 			const snap = `pi-${new Date().toISOString().replace(/[:.]/g, "-")}`;
@@ -198,10 +140,6 @@ export default function (pi: ExtensionAPI) {
 		// Make sure the working directory exists and belongs to the agent.
 		await client.mkdirp(cfg.instance, cfg.guestCwd, { uid: cfg.uid, gid: cfg.gid });
 
-		if (process.env.PI_INCUS_BACKEND === "pi-env") {
-			status(`deploying pi-env to ${cfg.instance}`);
-			backend = await connectPiEnv(t);
-		}
 		target = t;
 		status(`${cfg.instance}:${cfg.guestCwd} (${inst.type})`);
 		ctx?.ui.notify(`Incus: tools run in ${inst.type} "${cfg.instance}" at ${cfg.guestCwd} as ${cfg.user}`, "info");
@@ -261,7 +199,7 @@ export default function (pi: ExtensionAPI) {
 		const t = await ensure(ctx);
 		if (devboxRefresh) await devboxRefresh.catch(() => {});
 		return createBashTool(t.guestCwd, {
-			operations: ops(t).bash,
+			operations: createIncusBashOps(t),
 			commandPrefix: commandPrefix(),
 			// PI_* session variables are still forwarded by the ops layer, nothing else from the host.
 			exposeSessionEnvironment: true,
@@ -274,21 +212,21 @@ export default function (pi: ExtensionAPI) {
 		...templates.read,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const t = await ensure(ctx);
-			return createReadTool(t.guestCwd, { operations: ops(t).read }).execute(id, params, signal, onUpdate);
+			return createReadTool(t.guestCwd, { operations: createIncusReadOps(t) }).execute(id, params, signal, onUpdate);
 		},
 	});
 	pi.registerTool({
 		...templates.write,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const t = await ensure(ctx);
-			return createWriteTool(t.guestCwd, { operations: ops(t).write }).execute(id, params, signal, onUpdate);
+			return createWriteTool(t.guestCwd, { operations: createIncusWriteOps(t) }).execute(id, params, signal, onUpdate);
 		},
 	});
 	pi.registerTool({
 		...templates.edit,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const t = await ensure(ctx);
-			return createEditTool(t.guestCwd, { operations: ops(t).edit }).execute(id, params, signal, onUpdate);
+			return createEditTool(t.guestCwd, { operations: createIncusEditOps(t) }).execute(id, params, signal, onUpdate);
 		},
 	});
 	pi.registerTool({
@@ -301,7 +239,7 @@ export default function (pi: ExtensionAPI) {
 	// The user's own `!cmd` also runs in the VM.
 	pi.on("user_bash", async (_event, ctx) => {
 		const t = await ensure(ctx);
-		return { operations: ops(t).bash };
+		return { operations: createIncusBashOps(t) };
 	});
 
 	// Re-run devbox setup when the agent changes devbox.json.
@@ -324,8 +262,6 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
-		await backend?.close().catch(() => {});
-		backend = undefined;
 		target?.client.close();
 		target = undefined;
 		ready = undefined;
@@ -360,7 +296,6 @@ export default function (pi: ExtensionAPI) {
 					`Endpoint: ${t.client.endpoint}  project: ${t.client.project}`,
 					`Guest cwd: ${t.guestCwd}  user: ${t.user} (${t.uid}:${t.gid})  shell: ${t.shell}`,
 					`Devbox env: ${devboxEnvFile ?? "none"}`,
-					`Backend: ${backend?.name ?? "rest"}`,
 				].join("\n"),
 				"info",
 			);
@@ -387,7 +322,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			await t.client.restoreSnapshot(t.instance, name);
-			await waitForAgent(t.client, t.instance);
+			await t.client.waitForAgent(t.instance);
 			ctx.ui.notify(`Incus: restored ${name}`, "info");
 		},
 	});
@@ -398,6 +333,59 @@ export default function (pi: ExtensionAPI) {
 			const t = await ensure(ctx);
 			devboxRefresh = refreshDevbox(t, ctx);
 			await devboxRefresh;
+		},
+	});
+	pi.registerCommand("incus-setup", {
+		description: "Check the host for Incus and create the agent VM: /incus-setup [check] [name] [--share DIR] [--project P]",
+		handler: async (args, ctx) => {
+			let parsed: ReturnType<typeof parseSetupArgs>;
+			try {
+				parsed = parseSetupArgs(args.trim() ? args.trim().split(/\s+/) : []);
+			} catch (e) {
+				ctx.ui.notify(`incus-setup: ${(e as Error).message}`, "error");
+				return;
+			}
+			const opts = defaultSetupOptions({
+				instance: (pi.getFlag("incus") as string | undefined) || process.env.PI_INCUS_INSTANCE,
+				project: process.env.PI_INCUS_PROJECT,
+				...parsed.options,
+			});
+			const conn = connectionFromEnv();
+			const report = await checkHost(conn, opts);
+			ctx.ui.notify(`Incus host check:\n${formatChecks(report.checks)}`, report.ok ? "info" : "error");
+			if (parsed.command === "check" || !report.ok) return;
+
+			const toCreate = report.checks.filter((c) => c.detail === "will be created").map((c) => c.name);
+			const ok = await ctx.ui.confirm(
+				"Set up the Incus VM?",
+				(toCreate.length ? `Create ${toCreate.join(", ")}` : "Everything exists; start it, wait for provisioning") +
+					`, then snapshot ${opts.snapshot}. A new VM downloads an image and installs Nix and devbox (several minutes).`,
+			);
+			if (!ok) return;
+
+			setStatus(ctx, "Incus: setting up…");
+			let result: Awaited<ReturnType<typeof createSandbox>>;
+			try {
+				result = await createSandbox(conn, opts, (m) => setStatus(ctx, `Incus setup: ${m}`));
+			} catch (e) {
+				setStatus(ctx, "Incus: setup failed", "error");
+				ctx.ui.notify(`incus-setup failed: ${(e as Error).message ?? e}`, "error");
+				return;
+			}
+			ctx.ui.notify(
+				`Incus: created ${result.created.join(", ") || "nothing"}; kept ${result.kept.join(", ") || "nothing"}.`,
+				"info",
+			);
+
+			// Switch this session's tools to the new VM.
+			override = { instance: result.instance, project: result.project };
+			target?.client.close();
+			target = undefined;
+			ready = undefined;
+			devboxEnvFile = undefined;
+			devboxRefresh = undefined;
+			await ensure(ctx);
+			ctx.ui.notify(`For later sessions:\n${usageHint(result)}`, "info");
 		},
 	});
 }

@@ -212,3 +212,54 @@ Read `packages/coding-agent/docs/codemode.md` and `src/extensions/codemode/{tool
 - CLI forwards SIGTERM/SIGINT/SIGHUP to the program via the control socket → pi-env's
   `spawnTransport.close()` (stdin end + SIGTERM) shuts the daemon down cleanly through the CLI.
 - incus-agent non-interactive exec uses plain pipes for VMs (same path as the mock).
+
+## pi-env dropped; setup command added
+
+At the user's request, the pi-env backend was **removed** (it added a lot of code: the
+transport/deploy module, a Rust daemon per guest arch, and three more host packages; plus a
+dependency on pi-durable's experimental `ExecutionEnv`). The project stays with the
+replace-the-tools model. The code was restored from the commit before pi-env
+(`git checkout HEAD~1 -- extension/incus-client.ts extension/index.ts extension/package.json tsconfig.json`),
+the pienv tests, CLI shim and their node_modules links were deleted. The evaluation above is kept
+as history; the code is in the git history (commit 3fdbcab).
+
+Setup command:
+- Wrote `extension/setup.ts`, which replaces `vm/setup-host.sh`. It uses the REST client instead
+  of the `incus` CLI, so the same code works over a remote HTTPS endpoint and against the mock.
+  It has no pi imports, so it is also a standalone CLI (`node extension/setup.ts check|create`;
+  Node 22.18+ strips types by default).
+- `cloud-init.yaml` moved into `extension/` so it ships with the extension package
+  (`"files"` in package.json).
+- Checks use `GET /1.0` (`auth`, `api_extensions`, `environment.driver/firewall/server_version`),
+  `/1.0/storage-pools?recursion=1` + `/resources` (free space), and `/1.0/networks/<n>`.
+  Unix-socket errnos are translated: ENOENT/ECONNREFUSED → "install / incus admin init",
+  EACCES → "join incus-admin".
+- Firewall xtables is a hard fail, not a warning: `security.acls` on a bridge NIC requires nftables,
+  so the profile/instance would be rejected later anyway.
+- Create policy: make what's missing, never rewrite existing objects (a user may have tuned the ACL
+  or profile). Only exception: `--share` PATCHes the project's `restricted.devices.disk(.paths)` and
+  adds the instance's `workspace` device.
+- Two clients: one on the default project (server, pools, networks, projects, ACLs, since
+  `features.networks=false` puts ACLs in the default project) and one on `pi-agents` (profile,
+  instance, exec, snapshots).
+- `waitForAgent` moved from index.ts into `IncusClient` so setup and the extension share it.
+- The `/incus-setup` slash command: runs the checks → `ctx.ui.confirm` listing the objects to
+  create → provisions with progress in the status line → sets an in-memory override
+  `{instance, project}` that `config()` prefers over flag/env, resets the connection, reconnects.
+  The "no instance configured" error now mentions `/incus-setup`. The tools still fail closed.
+- Added `--cloud-init FILE` and `--ready-marker PATH` (custom provisioning; also how the tests
+  point the marker at a temp file).
+
+Testing:
+- Mock incusd extended: `GET /1.0`, storage pools + resources, networks, projects (GET/POST/PATCH),
+  network-acls, profiles, `POST /1.0/instances`, instance `PATCH`, an `exists` flag and an `onStart`
+  hook (simulates cloud-init writing the marker after boot). Mutating bodies recorded in `host.bodies`.
+- First run hung: my scripted edit to add `onStart` to the mock silently didn't apply (the indentation
+  didn't match), so the marker never appeared and the wait loop polled until the test timeout. The
+  same thing had happened to the instance GET/PATCH route. Both were fixed by hand; later scripted
+  edits assert that each replacement matched.
+- `test/setup.test.ts`: 8/8. e2e (pi harness) gained a test where no VM exists yet: the extension
+  fails closed with a hint, `/incus-setup` (confirm stubbed to true) creates everything, and the next
+  model `bash` call runs in the new VM's project as uid 1000. e2e 5/5; ops 20/20; tsc clean.
+- Root `package.json` (`"type": "module"`) re-added. It had been removed with the pi-env files, but
+  tsc needs it for `import.meta` in the tests.
