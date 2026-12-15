@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkHost, createSandbox, defaultSetupOptions, parseSetupArgs } from "../extension/setup.ts";
+import { checkHost, createSandbox, defaultSetupOptions, parseSetupArgs, profileDefinition } from "../extension/setup.ts";
 import { IncusClient } from "../extension/incus-client.ts";
 import { ensureWorkspaceView } from "../extension/workspace-share.ts";
 import { type MockIncus, startMockIncus } from "./mock-incus.ts";
@@ -40,9 +40,11 @@ test("check: a healthy host passes and lists what would be created", async () =>
 		assert.equal(report.ok, true);
 		assert.equal(report.pool, "default");
 		const c = byName(report.checks);
-		for (const k of ["connection", "version", "api extensions", "virtual machines", "firewall", "storage pool", "network"]) {
+		for (const k of ["connection", "version", "api extensions", "virtual machines", "firewall", "storage pool"]) {
 			assert.equal(c[k]?.status, "ok", `${k}: ${c[k]?.detail}`);
 		}
+		assert.equal(c["network pibr0"]?.detail, "will be created");
+		assert.equal(c["bridge netfilter"], undefined, "not needed without IPv6");
 		assert.equal(c["project pi-agents"]?.detail, "will be created");
 		assert.equal(c["template pi-template"]?.detail, "will be created");
 		assert.equal(c["allowed directories"]?.status, "ok");
@@ -61,7 +63,7 @@ test("check: missing socket, old version, no KVM, xtables, no bridge, low disk",
 		mock.host.server.api_extensions = mock.host.server.api_extensions.filter((x) => x !== "network_acl");
 		mock.host.pools[0]!.space = { used: 90 * 1024 ** 3, total: 100 * 1024 ** 3 };
 		delete mock.host.networks.incusbr0;
-		const report = await checkHost({ endpoint: mock.socketPath }, defaultSetupOptions());
+		const report = await checkHost({ endpoint: mock.socketPath }, defaultSetupOptions({ network: "incusbr0" }));
 		const c = byName(report.checks);
 		assert.equal(report.ok, false);
 		assert.equal(c.version?.status, "fail");
@@ -81,12 +83,25 @@ test("check: missing socket, old version, no KVM, xtables, no bridge, low disk",
 	});
 });
 
+test("check: br_netfilter missing, off and on", async () => {
+	await withMock(async (mock) => {
+		const bridgeSysctls = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+		const check = async () =>
+			byName((await checkHost({ endpoint: mock.socketPath }, defaultSetupOptions({ network: "incusbr0", bridgeSysctls }))).checks)["bridge netfilter"];
+		assert.match((await check())?.detail ?? "", /modprobe br_netfilter/);
+		fs.writeFileSync(path.join(bridgeSysctls, "bridge-nf-call-ip6tables"), "0\n");
+		assert.equal((await check())?.status, "warn");
+		fs.writeFileSync(path.join(bridgeSysctls, "bridge-nf-call-ip6tables"), "1\n");
+		assert.equal((await check())?.status, "ok");
+	});
+});
+
 test("create: provisions project, ACL, profile and template VM, waits for cloud-init, snapshots, stops it", async () => {
 	await withMock(async (mock, marker) => {
 		const log: string[] = [];
 		const opts = defaultSetupOptions({ readyMarker: marker, allow: [codeRoot] });
 		const result = await createSandbox({ endpoint: mock.socketPath }, opts, (m) => log.push(m));
-		assert.deepEqual(result.created, ["project pi-agents", "ACL pi-egress", "profile pi-agent", "template pi-template", "snapshot clean-base"]);
+		assert.deepEqual(result.created, ["project pi-agents", "ACL pi-egress", "network pibr0", "profile pi-agent", "template pi-template", "snapshot clean-base"]);
 		assert.deepEqual(result.kept, []);
 
 		const project = mock.host.projects["pi-agents"]!.config;
@@ -96,13 +111,13 @@ test("create: provisions project, ACL, profile and template VM, waits for cloud-
 		assert.equal(project["restricted.devices.disk.paths"], codeRoot);
 		assert.equal(project["limits.cpu"], undefined, "no project-wide caps that count stopped VMs");
 		assert.equal(project["restricted.snapshots"], "allow");
-		assert.equal(project["restricted.networks.access"], "incusbr0");
+		assert.equal(project["restricted.networks.access"], "pibr0");
 
 		const acl = mock.host.acls["pi-egress"] as { egress: Record<string, string>[] };
 		assert.ok(acl.egress.every((r) => r.state === "enabled"));
 		assert.deepEqual(
 			acl.egress.filter((r) => r.action === "reject").map((r) => r.destination),
-			["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
+			["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"],
 		);
 
 		// The profile and instance live in the project; the ACL in the default project.
@@ -114,8 +129,17 @@ test("create: provisions project, ACL, profile and template VM, waits for cloud-
 		};
 		assert.match(profile.config["cloud-init.user-data"] ?? "", /^#cloud-config/);
 		assert.equal(profile.devices.root?.pool, "default");
-		assert.equal(profile.devices.eth0?.["security.acls"], "pi-egress");
+		assert.equal(profile.devices.eth0?.["security.acls"], undefined, "Incus 6.0 can't find a NIC's ACL from this project");
+		const net = mock.host.networks.pibr0?.config;
+		assert.equal(net?.["security.acls"], "pi-egress");
+		assert.equal(net?.["security.acls.default.egress.action"], "reject");
 		assert.equal(profile.devices.eth0?.["security.port_isolation"], "true");
+		assert.equal(profile.devices.eth0?.network, "pibr0");
+		assert.equal(profile.devices.eth0?.["security.ipv6_filtering"], undefined, "needs br_netfilter; pibr0 has no IPv6");
+		assert.equal(mock.host.networks.pibr0?.config?.["ipv6.address"], "none");
+		const shared = profileDefinition({ ...opts, network: "incusbr0" }, "default", true).devices.eth0 as Record<string, string>;
+		assert.equal(shared["security.ipv6_filtering"], "true");
+		assert.equal(shared["security.acls"], "pi-egress", "never without the ACL");
 		const inst = req("POST /1.0/instances?project=pi-agents")?.body as Record<string, unknown>;
 		assert.equal(inst.type, "virtual-machine");
 		assert.deepEqual(inst.profiles, ["pi-agent"]);
@@ -139,9 +163,13 @@ test("create: provisions project, ACL, profile and template VM, waits for cloud-
 		const before = mock.host.bodies.length;
 		const again = await createSandbox({ endpoint: mock.socketPath }, opts);
 		assert.deepEqual(again.created, []);
-		assert.equal(again.kept.length, 5);
+		assert.equal(again.kept.length, 6);
 		assert.equal(mock.host.bodies.length, before);
 		assert.deepEqual(mock.instance.snapshots, ["clean-base"]);
+
+		// A pibr0 without the ACL would leave egress open.
+		delete mock.host.networks.pibr0!.config!["security.acls"];
+		await assert.rejects(createSandbox({ endpoint: mock.socketPath }, opts), /does not have the pi-egress ACL/);
 	});
 });
 

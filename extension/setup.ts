@@ -5,13 +5,14 @@
  *
  *   node extension/setup.ts check  [--allow DIR,...] [--project pi-agents] [--template pi-template]
  *   node extension/setup.ts create [--allow DIR,...] [--project pi-agents] [--template pi-template]
- *                                  [--pool NAME] [--network incusbr0] [--image ubuntu/24.04/cloud]
+ *                                  [--pool NAME] [--network pibr0] [--image ubuntu/24.04/cloud]
  *                                  [--cloud-init FILE --ready-marker PATH]   (custom provisioning)
  *
  * The connection comes from the same variables as the extension (PI_INCUS_ENDPOINT, PI_INCUS_TLS_*).
  *
  * `create` makes whatever is missing, and leaves existing objects alone (apart from adding
  * --allow directories to an existing project):
+ *   - network  pibr0        NAT bridge for these VMs only, without IPv6 (--network uses an existing one)
  *   - project  pi-agents    restricted; host directories under --allow (default: your home
  *                           directory) may be mounted into VMs; snapshots allowed
  *   - ACL      pi-egress    egress: reject private/link-local/CGNAT ranges, allow DNS, HTTP(S), SSH
@@ -47,22 +48,34 @@ export interface SetupOptions {
 	readyMarker: string;
 	readyTimeoutMs: number;
 	snapshot: string;
+	/** The bridge netfilter sysctls, which exist only while br_netfilter is loaded (tests change it). */
+	bridgeSysctls: string;
 }
 
 export const DEFAULT_CLOUD_INIT = fileURLToPath(new URL("./cloud-init.yaml", import.meta.url));
+
+export const ACL_NAME = "pi-egress";
+const ACL_CONFIG = {
+	"security.acls": ACL_NAME,
+	"security.acls.default.egress.action": "reject",
+	"security.acls.default.ingress.action": "reject",
+};
+/** The bridge setup creates. Any other --network must already exist. */
+export const NETWORK_NAME = "pibr0";
 
 export function defaultSetupOptions(overrides: Partial<SetupOptions> = {}): SetupOptions {
 	const opts: SetupOptions = {
 		template: TEMPLATE_NAME,
 		project: "pi-agents",
 		allow: [],
-		network: "incusbr0",
+		network: NETWORK_NAME,
 		image: "ubuntu/24.04/cloud",
 		imageServer: "https://images.linuxcontainers.org",
 		cloudInit: "",
 		readyMarker: "/var/lib/pi-agent-ready",
 		readyTimeoutMs: 30 * 60_000,
 		snapshot: "clean-base",
+		bridgeSysctls: "/proc/sys/net/bridge",
 	};
 	for (const [k, v] of Object.entries(overrides)) if (v !== undefined) (opts as unknown as Record<string, unknown>)[k] = v;
 	if (!opts.cloudInit) opts.cloudInit = fs.readFileSync(DEFAULT_CLOUD_INIT, "utf8");
@@ -71,7 +84,6 @@ export function defaultSetupOptions(overrides: Partial<SetupOptions> = {}): Setu
 	return opts;
 }
 
-export const ACL_NAME = "pi-egress";
 export const PROFILE_NAME = "pi-agent";
 const MIN_VERSION = [6, 0];
 const MIN_FREE_BYTES = 50 * 1024 ** 3;
@@ -133,28 +145,30 @@ const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(0)} GiB`;
 
 /**
  * Check that the host can run a pi agent VM, and report which setup objects already exist.
- * `ok` is false if any check failed; `pool` is the storage pool `create` would use.
+ * `ok` is false if any check failed; `pool` is the storage pool `create` would use,
+ * and `ipv6` says whether the network has IPv6.
  */
 export async function checkHost(
 	conn: IncusConnectionOptions,
 	opts: SetupOptions,
-): Promise<{ ok: boolean; checks: Check[]; pool?: string }> {
+): Promise<{ ok: boolean; checks: Check[]; pool?: string; ipv6: boolean }> {
 	const checks: Check[] = [];
 	const add = (name: string, status: CheckStatus, detail: string) => checks.push({ name, status, detail });
 	const admin = new IncusClient({ ...conn, project: "default" });
 	const proj = new IncusClient({ ...conn, project: opts.project });
 	let pool: string | undefined;
+	let ipv6 = false;
 	try {
 		let server: ServerInfo;
 		try {
 			server = (await admin.json<ServerInfo>("GET", "/1.0")).metadata;
 		} catch (e) {
 			add("connection", "fail", e instanceof IncusError ? e.message : describeConnectError(e, admin.endpoint));
-			return { ok: false, checks };
+			return { ok: false, checks, ipv6 };
 		}
 		if (server.auth !== "trusted") {
 			add("connection", "fail", `connected to ${admin.endpoint} but not trusted. Add this client: \`incus config trust add\`.`);
-			return { ok: false, checks };
+			return { ok: false, checks, ipv6 };
 		}
 		add("connection", "ok", admin.endpoint);
 
@@ -201,12 +215,35 @@ export async function checkHost(
 		}
 
 		try {
-			const net = (await admin.json<{ managed: boolean; type: string }>("GET", `/1.0/networks/${encodeURIComponent(opts.network)}`)).metadata;
+			const net = (await admin.json<{ managed: boolean; type: string; config?: Record<string, string> }>("GET", `/1.0/networks/${encodeURIComponent(opts.network)}`)).metadata;
+			ipv6 = (net.config?.["ipv6.address"] ?? "none") !== "none";
 			const good = net.managed && net.type === "bridge";
 			add("network", good ? "ok" : "fail", good ? `${opts.network} (managed bridge)` : `${opts.network} is not a managed bridge (${net.type})`);
 		} catch (e) {
 			if (!(e instanceof IncusError && e.status === 404)) throw e;
-			add("network", "fail", `${opts.network} not found. Run \`incus admin init\` or pass --network.`);
+			if (opts.network === NETWORK_NAME) add(`network ${NETWORK_NAME}`, "info", "will be created");
+			else add("network", "fail", `${opts.network} not found. Create it, or leave out --network to use ${NETWORK_NAME}.`);
+		}
+		// On a bridge with IPv6 the NIC gets security.ipv6_filtering, and Incus refuses to start it without
+		// br_netfilter. A warning, not a
+		// failure: it looks at this machine, and a forwarded socket may lead to another one.
+		if (ipv6 && !/^https?:/.test(admin.endpoint)) {
+			let value: string | undefined;
+			try {
+				value = fs.readFileSync(path.join(opts.bridgeSysctls, "bridge-nf-call-ip6tables"), "utf8").trim();
+			} catch {
+				/* module not loaded */
+			}
+			add(
+				"bridge netfilter",
+				value === "1" ? "ok" : "warn",
+				value === "1"
+					? "br_netfilter loaded (needed for IPv6 filtering)"
+					: value === undefined
+						? "br_netfilter is not loaded, so VMs won't start. Run `sudo modprobe br_netfilter`, and " +
+							"`echo br_netfilter | sudo tee /etc/modules-load.d/br_netfilter.conf` to keep it after a reboot."
+						: "VMs won't start: run `sudo sysctl net.bridge.bridge-nf-call-ip6tables=1`.",
+			);
 		}
 
 		const missingDirs = opts.allow.filter((d) => !(fs.existsSync(d) && fs.statSync(d).isDirectory()));
@@ -247,7 +284,7 @@ export async function checkHost(
 		admin.close();
 		proj.close();
 	}
-	return { ok: !checks.some((c) => c.status === "fail"), checks, pool };
+	return { ok: !checks.some((c) => c.status === "fail"), checks, pool, ipv6 };
 }
 
 export function formatChecks(checks: Check[]): string {
@@ -283,7 +320,7 @@ export function projectConfig(opts: SetupOptions): Record<string, string> {
 export function aclRules() {
 	const rule = (r: Record<string, string>) => ({ state: "enabled", ...r });
 	return [
-		...["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"].map((destination) =>
+		...["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"].map((destination) =>
 			rule({ action: "reject", destination, description: "no LAN / metadata" }),
 		),
 		rule({ action: "allow", protocol: "udp", destination_port: "53", description: "DNS" }),
@@ -295,7 +332,24 @@ export function aclRules() {
 	// own DHCP/DNS are baseline rules applied before ACLs, so name resolution keeps working.
 }
 
-export function profileDefinition(opts: SetupOptions, pool: string) {
+/**
+ * A bridge of our own: port isolation doesn't separate a VM from non-isolated instances on a shared
+ * bridge, and without IPv6 there is nothing for security.ipv6_filtering (which needs the host-wide
+ * br_netfilter module) to protect.
+ *
+ * It carries the ACL itself. Incus 6.0 looks up a NIC's ACL in the instance's project, so in a project
+ * with features.networks=false (ours) a VM with the ACL on its NIC doesn't start.
+ */
+export function networkDefinition() {
+	return {
+		name: NETWORK_NAME,
+		type: "bridge",
+		description: "pi agent VMs",
+		config: { "ipv4.address": "auto", "ipv4.nat": "true", "ipv6.address": "none", ...ACL_CONFIG },
+	};
+}
+
+export function profileDefinition(opts: SetupOptions, pool: string, ipv6: boolean) {
 	return {
 		name: PROFILE_NAME,
 		description: "pi coding agent VM",
@@ -315,13 +369,12 @@ export function profileDefinition(opts: SetupOptions, pool: string) {
 				type: "nic",
 				network: opts.network,
 				name: "eth0",
-				"security.acls": ACL_NAME,
-				"security.acls.default.egress.action": "reject",
-				"security.acls.default.ingress.action": "reject",
+				// On a bridge we don't own, only the NIC may carry the ACL (fails closed on Incus 6.0).
+				...(opts.network === NETWORK_NAME ? {} : ACL_CONFIG),
 				// Untrusted guest: no spoofing, no talking to other instances on the bridge.
 				"security.mac_filtering": "true",
 				"security.ipv4_filtering": "true",
-				"security.ipv6_filtering": "true",
+				...(ipv6 ? { "security.ipv6_filtering": "true" } : {}),
 				"security.port_isolation": "true",
 			},
 		},
@@ -350,6 +403,7 @@ export async function createSandbox(
 	if (!report.ok || !report.pool) {
 		throw new Error(`host checks failed:\n${formatChecks(report.checks.filter((c) => c.status !== "info"))}`);
 	}
+	for (const c of report.checks) if (c.status === "warn") log(`warning: ${c.name}: ${c.detail}`);
 	const pool = report.pool;
 	const admin = new IncusClient({ ...conn, project: "default" });
 	const proj = new IncusClient({ ...conn, project: opts.project });
@@ -399,11 +453,26 @@ export async function createSandbox(
 			done(`ACL ${ACL_NAME}`, true);
 		}
 
+		// Network (after the ACL it refers to)
+		if (opts.network === NETWORK_NAME) {
+			const netPath = `/1.0/networks/${NETWORK_NAME}`;
+			if (await exists(() => admin.json("GET", netPath))) {
+				done(`network ${NETWORK_NAME}`, false);
+				const { config } = (await admin.json<{ config?: Record<string, string> }>("GET", netPath)).metadata;
+				if (!(config?.["security.acls"] ?? "").split(",").includes(ACL_NAME)) {
+					throw new Error(`network ${NETWORK_NAME} does not have the ${ACL_NAME} ACL, so VMs would have open egress. Delete it, or set security.acls=${ACL_NAME}.`);
+				}
+			} else {
+				await admin.json("POST", "/1.0/networks", networkDefinition());
+				done(`network ${NETWORK_NAME}`, true);
+			}
+		}
+
 		// Profile
 		if (await exists(() => proj.json("GET", `/1.0/profiles/${PROFILE_NAME}`))) {
 			done(`profile ${PROFILE_NAME}`, false);
 		} else {
-			await proj.json("POST", "/1.0/profiles", profileDefinition(opts, pool));
+			await proj.json("POST", "/1.0/profiles", profileDefinition(opts, pool, report.ipv6));
 			done(`profile ${PROFILE_NAME}`, true);
 		}
 
@@ -445,6 +514,19 @@ export async function createSandbox(
 		for (;;) {
 			const res = await proj.execCapture(opts.template, ["test", "-e", opts.readyMarker]);
 			if (res.exitCode === 0) break;
+			// Finished without the marker: waiting longer won't help.
+			const state = await proj.execCapture(opts.template, ["cloud-init", "status"]).catch(() => undefined);
+			if (
+				/^status: (done|error)/m.test(state?.stdout ?? "") &&
+				(await proj.execCapture(opts.template, ["test", "-e", opts.readyMarker])).exitCode !== 0
+			) {
+				throw new Error(
+					`cloud-init finished without provisioning ${opts.template}. Incus hands a VM its cloud-init data only on ` +
+						"the first start, so if that start failed, delete the template and run setup again: " +
+						`incus --project ${opts.project} delete -f ${opts.template}` +
+						`\nLog: incus --project ${opts.project} exec ${opts.template} -- tail -50 /var/log/cloud-init-output.log`,
+				);
+			}
 			if (Date.now() - start > opts.readyTimeoutMs) {
 				const status = await proj.execCapture(opts.template, ["cloud-init", "status", "--long"]).catch(() => undefined);
 				throw new Error(
