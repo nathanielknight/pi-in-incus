@@ -1,10 +1,36 @@
 {
-	"name": "pi-incus-tools-dev",
+	"name": "pi-in-incus",
+	"version": "0.1.0",
+	"description": "Run the pi coding agent's read/write/edit/bash tools inside a per-project Incus VM",
+	"keywords": ["pi-package", "incus", "sandbox", "vm"],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/nathanielknight/pi-in-incus.git"
+	},
 	"private": true,
 	"type": "module",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"files": ["extension/", "vm/", "README.md", "docs/"],
+	"pi": {
+		"extensions": ["./extension/index.ts"]
+	},
 	"scripts": {
+		"setup": "node extension/setup.ts",
 		"test": "node --test test/ops.test.ts test/setup.test.ts test/project-vm.test.ts",
-		"typecheck": "tsc -p tsconfig.json",
-		"setup": "node extension/setup.ts"
+		"typecheck": "tsc -p tsconfig.json"
+	},
+	"dependencies": {
+		"ws": "^8.18.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "^1.10.0",
+		"@types/node": "^22.0.0",
+		"@types/ws": "^8.5.12",
+		"typescript": "^5.6.0"
 	}
 }

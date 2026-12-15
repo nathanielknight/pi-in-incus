@@ -19,7 +19,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createCodemodeExtension } from "../src/extensions/codemode/index.ts";
 import { createHarness, getToolResult } from "./suite/harness.ts";
 
-const projectDir = process.env.PI_INCUS_TOOLS_DIR as string;
+const projectDir = process.env.PI_IN_INCUS_DIR as string;
 const { startMockIncus } = await import(path.join(projectDir, "test/mock-incus.ts"));
 const { default: incusExtension } = await import(path.join(projectDir, "extension/index.ts"));
 const { projectVmName } = await import(path.join(projectDir, "extension/project-vm.ts"));

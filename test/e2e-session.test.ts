@@ -5,7 +5,7 @@
  * (real bind mount + real bindfs), and the model's write → edit → read → bash run there.
  *
  * pi's harness lives in the pi test tree, so run via ./run-e2e.sh, which copies this file there
- * and runs vitest. PI_INCUS_TOOLS_DIR points back at this project. Needs root, bindfs, /dev/fuse.
+ * and runs vitest. PI_IN_INCUS_DIR points back at this project. Needs root, bindfs, /dev/fuse.
  */
 
 import { spawnSync } from "node:child_process";
@@ -16,7 +16,7 @@ import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@ear
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { createHarness, createTestUiContext, getToolResult } from "./suite/harness.ts";
 
-const projectDir = process.env.PI_INCUS_TOOLS_DIR as string;
+const projectDir = process.env.PI_IN_INCUS_DIR as string;
 const { startMockIncus } = await import(path.join(projectDir, "test/mock-incus.ts"));
 const { default: incusExtension } = await import(path.join(projectDir, "extension/index.ts"));
 const { projectVmName } = await import(path.join(projectDir, "extension/project-vm.ts"));
@@ -77,9 +77,9 @@ describe("pi + pi-incus extension (mock incusd)", () => {
 	});
 
 	test("the real extension loader accepts the extension and it overrides the four tools", async () => {
-		const result = await discoverAndLoadExtensions([path.join(projectDir, "extension")], process.cwd());
+		const result = await discoverAndLoadExtensions([projectDir], process.cwd());
 		expect(result.errors).toEqual([]);
-		const ext = result.extensions.find((e: { path: string }) => e.path.includes("pi-incus-tools"));
+		const ext = result.extensions.find((e: { path: string }) => e.path.endsWith(path.join("extension", "index.ts")));
 		expect(ext).toBeDefined();
 		expect([...ext.tools.keys()].sort()).toEqual(["bash", "edit", "read", "write"]);
 		expect([...ext.commands.keys()].sort()).toEqual(["devbox-refresh", "incus", "incus-restore", "incus-setup", "incus-snapshot"]);

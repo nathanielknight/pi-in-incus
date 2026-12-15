@@ -9,8 +9,9 @@
  * the directory mounted at the same path inside it. So pi works as usual: start it in your
  * project, and the agent edits that project, but every command runs in the project's VM.
  *
- * Usage (after `/incus-setup` or `node extension/setup.ts create` once):
- *   cd ~/code/myproject && pi -e /path/to/pi-incus-tools/extension
+ * Usage:
+ *   pi install git:github.com/nathanielknight/pi-in-incus
+ *   cd ~/code/myproject && pi        # then, once per host: /incus-setup
  *
  * Configuration (flag > environment variable > default):
  *   --incus / PI_INCUS_INSTANCE        VM name override       (default: pi-<dirname>-<hash of path>)
