@@ -37,7 +37,9 @@ extension/
   incus-ops.ts      The four *Operations on top of the client, plus host↔guest path mapping.
   setup.ts          Host checks + idempotent provisioning (project, egress ACL, profile, VM, readiness,
                     clean-base snapshot) over the REST API. No pi dependency; also a CLI.
-  cloud-init.yaml   Guest provisioning: agent user (1000), /workspace, base packages, multi-user Nix, devbox.
+  workspace-share.ts  The /workspace bindfs view of a shared host folder (no root-owned files on the host).
+  cloud-init.yaml   Guest provisioning: agent user (1000, passwordless sudo), /workspace, base packages,
+                    bindfs, multi-user Nix, devbox.
   index.ts          The pi extension: overrides read/write/edit/bash, routes `!cmd` too, rewrites
                     the system prompt's <cwd>, handles autostart/readiness/devbox; adds /incus-setup,
                     /incus, /incus-snapshot, /incus-restore and /devbox-refresh.
@@ -47,7 +49,8 @@ vm/
 test/
   mock-incus.ts     A stand-in incusd speaking the same protocol (for machines without KVM).
   ops.test.ts       20 tests: pi's real tools against the mock.
-  setup.test.ts     8 tests: host checks, provisioning, idempotency, --share, timeouts, the CLI.
+  setup.test.ts     10 tests: host checks, provisioning, idempotency, --share, timeouts, the CLI, and
+                    the shared-folder view with real bindfs.
   e2e-session.test.ts + run-e2e.sh   A full pi AgentSession with a scripted model, run inside pi's
                                      harness, including /incus-setup on a host with no VM yet.
   e2e-codemode.test.ts               The same code-mode script with and without the extension.
@@ -118,10 +121,32 @@ except for the single change `--share` needs on an existing project (allow that 
    a NIC with the ACL, default-reject and MAC/IP filtering plus port isolation, and
    `extension/cloud-init.yaml` as user-data.
 4. VM `pi-sandbox`, from `images:ubuntu/24.04/cloud` (simplestreams pull), with the optional
-   `/workspace` share; then it is started.
+   host folder attached at `/mnt/pi-share`; then it is started.
 5. Wait for `incus-agent`, then for cloud-init's ready marker (30 min limit; on timeout it shows
    `cloud-init status --long`), then take the `clean-base` snapshot. A half-provisioned VM is never
-   snapshotted.
+   snapshotted. With a shared folder, `/workspace` is mounted as its bindfs view (next section).
+
+## Agent privileges: passwordless sudo, safe shared folders
+
+The agent runs as `agent` (uid 1000) with **passwordless sudo**, so it can `apt install`, edit
+`/etc` or run services as it needs. The system prompt says so. The VM remains the boundary: the
+egress ACL and NIC filtering are enforced on the host, so guest root can't get around them, and
+snapshots undo a broken guest.
+
+The risk sudo adds is to a **shared host folder**. virtiofs passes raw uids through, and Incus can't
+remap them for VMs (`shift` is containers-only), so a `sudo npm install` would leave root-owned
+directories on your machine that you couldn't edit or delete. So a shared folder is attached at
+`/mnt/pi-share`, and `/workspace` is a **bindfs view** of it (`extension/workspace-share.ts`):
+
+- everything created through it, by root or the agent, is owned on the host by the folder's
+  owner (read in the guest, so your uid doesn't have to be 1000);
+- `chown`/`chgrp` are ignored;
+- the agent sees everything as its own, so it can always clean up without sudo.
+
+The extension mounts the view on every connect and after `/incus-restore`. If a share exists but
+the view can't be mounted, the tools refuse to run. This prevents accidents, not a determined guest
+root, who could unmount the view or write to `/mnt/pi-share` directly; setuid bits also pass
+through (bindfs can't filter them). Details are in `REQUIREMENTS.md` §4.3.
 
 `--cloud-init FILE --ready-marker PATH` substitute your own provisioning. `--pool`, `--network` and
 `--image` cover hosts that differ from the defaults.
@@ -161,6 +186,9 @@ are byte-identical. The final results below are from earendil-works/pi.
   snapshot taken only after the ready marker; a second run creating and posting nothing;
   `--share` against existing objects; refusing a container under the VM's name; cloud-init timeout;
   and the CLI's output and exit codes.
+  Two more use **real bindfs** through the mock's exec: a root-created tree, plus a `chown -R 0:0`,
+  landed owned by the host user (uid 1234 in the test) and the agent deleted it without sudo; a
+  view that can't be mounted makes the call fail rather than fall back. (10/10.)
 - **The code-mode e2e run passed 2/2** (see below).
 - **The session e2e run passed 3/3.** The third test starts with no VM: the extension refuses to run
   and points at `/incus-setup`; the command checks, asks, creates and snapshots the VM, and the
@@ -260,8 +288,11 @@ recorded in `notes.md` and in this folder's git history.
 - **Permission checks** in `access` use mode bits only (no ACLs or supplementary groups). The
   authoritative check would be an exec of `test -w` as the agent, at the cost of an extra round
   trip.
-- **Shared-directory mode** weakens isolation: snapshots don't cover the host directory. Prefer a
-  VM-local workspace plus git (see `REQUIREMENTS.md` §4.3).
+- **Shared-directory mode** weakens isolation: the agent can change your files in that folder and
+  snapshots don't cover them. The bindfs view keeps them yours, but doesn't stop a deliberate guest
+  root. Prefer a VM-local workspace plus git (see `REQUIREMENTS.md` §4.3).
+- **bindfs inside a real VM** (FUSE over a virtiofs mount, mounted after `incus-agent`'s own share
+  mount) is untested here; it was tested over a bind mount.
 
 ## Reproducing the tests
 
@@ -272,6 +303,7 @@ mkdir -p node_modules/@earendil-works
 ln -s $PWD/pi-mono/packages/coding-agent node_modules/@earendil-works/pi-coding-agent
 ln -s $PWD/pi-mono/packages/ai          node_modules/@earendil-works/pi-ai
 ln -s $PWD/pi-mono/node_modules/ws      node_modules/ws
-node --test test/ops.test.ts test/setup.test.ts   # needs root (spawns commands as uid 1000)
+node --test test/ops.test.ts test/setup.test.ts   # needs root (spawns commands as uid 1000);
+                                                  # the bindfs tests skip without bindfs + /dev/fuse
 PI_MONO=$PWD/pi-mono ./test/run-e2e.sh
 ```

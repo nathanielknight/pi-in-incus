@@ -59,9 +59,9 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 
 | # | Requirement | Level |
 |---|---|---|
-| A1 | Create an unprivileged user that commands run as, and that owns new files. The defaults are `agent`, uid/gid 1000, home `/home/agent`, overridable with `PI_INCUS_USER/UID/GID/HOME`. The files API itself runs as root in the guest, so the extension checks write permission itself (owner/group/other mode bits only; ACLs and supplementary groups are ignored). | MUST |
+| A1 | Create a non-root user that commands run as, and that owns new files. The defaults are `agent`, uid/gid 1000, home `/home/agent`, overridable with `PI_INCUS_USER/UID/GID/HOME`. The files API itself runs as root in the guest, so the extension checks write permission itself (owner/group/other mode bits only; ACLs and supplementary groups are ignored). | MUST |
 | A2 | `/workspace` (or `PI_INCUS_WORKDIR`) must be writable by that user. The extension creates it if missing. | MUST |
-| A3 | Decide on **sudo**. Without it (the default) the agent cannot `apt install`, but cannot change the guest's network config or snapshot state either. With passwordless sudo the VM is still the boundary; any root-level change in the guest is undone by `/incus-restore`. Devbox and Nix need no sudo for project tools, which is one reason to use them. | SHOULD decide |
+| A3 | **Passwordless sudo** (the default in `cloud-init.yaml`), so the agent can `apt install`, edit `/etc` and run services. The VM stays the boundary: the egress ACL and NIC filtering are enforced on the host, so guest root can't bypass them; a broken guest is undone by `/incus-restore`. The agent still runs as uid 1000, not root, so files it creates are its own and sudo is a deliberate step. Devbox and Nix still need no sudo for project tools. | MUST (handled) |
 | A4 | Give the agent a git identity (`~/.gitconfig`) and `safe.directory=/workspace`. | SHOULD |
 
 ### 4.3 Workspace modes
@@ -69,8 +69,29 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 | Mode | How | Pros | Cons |
 |---|---|---|---|
 | **VM-local** (recommended) | `/workspace` lives in the VM. The agent clones the repo; you pull its results with `git` (push a branch) or `incus file pull -r`. | Strongest isolation: the agent cannot touch host files. Snapshots cover code and environment together. | You need a sync step. The agent needs repo credentials, so use a deploy key or fine-grained token scoped to one repo. |
-| Shared directory | `incus config device add <vm> workspace disk source=<host dir> path=/workspace` (virtiofs) | Edits show up live in your editor. Same feel as running pi locally. | The agent can modify or delete host files in that directory, and snapshots don't cover them. uids pass through, so the guest agent uid should match your host uid (or set `PI_INCUS_UID`). The project needs `restricted.devices.disk=allow` plus `.paths`. |
+| Shared directory | `setup.ts create --share <host dir>`: a virtiofs disk device at `/mnt/pi-share`, and `/workspace` as a **bindfs view** of it (`extension/workspace-share.ts`, mounted by the extension at every connect and restore) | Edits show up live in your editor. Same feel as running pi locally. | The agent can modify or delete host files in that directory, and snapshots don't cover them. The project needs `restricted.devices.disk=allow` plus `.paths`. See S1–S3 below. |
 | Copy-in / copy-out | `incus file push -r` at the start and `incus file pull -r` at the end | Simple and explicit. | Easy to forget, and the two sides drift. |
+
+**Shared directory and sudo.** virtiofs passes raw uids through, and Incus can't remap them for VMs
+(the disk device's `shift` option is containers-only). Without a remap, anything the agent creates
+with sudo (`sudo npm install`, a root-run build, `sudo mkdir`) would land on the host owned by root,
+and you could no longer edit or delete it. The bindfs view fixes that in the guest:
+
+| # | Requirement | How |
+|---|---|---|
+| S1 | New files and directories in the share belong to the share's host owner, whoever creates them, root included. | `--create-for-user/--create-for-group` = owner of `/mnt/pi-share` (read in the guest, so any host uid works, not just 1000) |
+| S2 | Ownership can't be changed to root later. | `--chown-ignore --chgrp-ignore` |
+| S3 | The agent can edit and delete everything in `/workspace` without sudo. | `--force-user/--force-group` = the agent |
+
+Tested with real bindfs 1.14.7 (`test/setup.test.ts`): a root-created `node_modules` tree and a
+`chown -R 0:0` landed as the host owner and the agent (no sudo) deleted it. Two caveats:
+- **Not proof against a determined root.** Guest root can unmount the view or write to
+  `/mnt/pi-share` directly. The view stops accidents, which is what sudo use mostly produces.
+- **setuid/setgid bits pass through.** bindfs's `--chmod-filter` doesn't strip them. Such files
+  are owned by you, so they can only gain your own privileges.
+
+If the view can't be mounted (bindfs missing, say), the extension refuses to run rather than let
+the agent write to the raw share or to a VM-local `/workspace` that isn't your folder.
 
 ### 4.4 Network
 
@@ -116,7 +137,7 @@ different:
   repo, so the agent gets the toolchain the humans use.
 - **Pinned and reproducible**: Nix packages are locked in `devbox.lock`. `nodejs@22` means the same
   build everywhere.
-- **No root needed**: the unprivileged agent can `devbox add ripgrep` itself, and the extension
+- **No root needed**: the agent can `devbox add ripgrep` itself without sudo, and the extension
   re-loads the environment when the agent edits `devbox.json`.
 - **Fast per-command**: the extension runs `devbox install` and
   `devbox shellenv --init-hook > ~/.cache/pi-incus/devbox-env-<hash>.sh` once, after which each bash
@@ -164,7 +185,8 @@ certificate and the per-repository devbox files stay manual.
 [ ] ACL pi-egress on the NIC; MAC/IP filtering and port isolation
 [ ] profile pi-agent: 4 CPU / 8 GiB / 40 GiB root, cloud-init user-data
 [ ] VM from images:ubuntu/24.04/cloud --vm; cloud-init done (/var/lib/pi-agent-ready)
-[ ] user agent (1000:1000), /workspace owned by agent, git identity
+[ ] user agent (1000:1000) with passwordless sudo, /workspace owned by agent, git identity
+[ ] with a shared folder: bindfs in the guest, /workspace mounted as the view of /mnt/pi-share
 [ ] Nix (multi-user) + devbox installed and pre-warmed as agent
 [ ] clean-base snapshot
 [ ] restricted TLS client certificate for pi (or accept the root-equivalent unix socket)

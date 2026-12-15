@@ -115,6 +115,8 @@ describe("pi + pi-incus extension (mock incusd)", () => {
 			expect(prompt).not.toContain(harness.tempDir);
 			expect(prompt).toContain(`Incus virtual machine \\"pi-sandbox\\"`);
 			expect(prompt).toContain("devbox.json");
+			expect(prompt).toContain("passwordless sudo");
+			expect(prompt).not.toContain("folder shared from the user's computer"); // no share in this VM
 
 			// Autostart + snapshot-on-start happened through the API.
 			expect(mock.requests.some((r: string) => r.startsWith("PUT /1.0/instances/pi-sandbox/state"))).toBe(true);

@@ -263,3 +263,41 @@ Testing:
   model `bash` call runs in the new VM's project as uid 1000. e2e 5/5; ops 20/20; tsc clean.
 - Root `package.json` (`"type": "module"`) re-added. It had been removed with the pi-env files, but
   tsc needs it for `import.meta` in the tests.
+
+## Passwordless sudo + shared-folder protection
+
+User asked: keep sudo as the only privilege option, passwordless by default, maximum agency, but no
+undeletable files in shared folders.
+
+- cloud-init: `sudo: "ALL=(ALL) NOPASSWD:ALL"` for `agent`, plus the `bindfs` package. The agent
+  still runs as uid 1000 (not root), so sudo is an explicit step and the agent's own files are
+  its own.
+- Problem: virtiofs passes raw uids. Root-created files in a shared host folder become host root's,
+  and the host user can't edit them or delete root-owned *directories* (deleting needs write on the
+  containing dir). Checked the Incus docs in the local source checkout: the disk device's `shift` is
+  "only for containers"; no other uid-mapping option for VM shares. (`raw.qemu` would be needed for
+  virtiofsd tricks, and the restricted project blocks low-level options anyway.)
+- Solution: share device at `/mnt/pi-share`, `/workspace` = bindfs view:
+  `bindfs -o allow_other,nosuid,nodev --force-user=1000 --force-group=1000
+   --create-for-user=<owner of share> --create-for-group=<group> --chown-ignore --chgrp-ignore`.
+  Owner is read with `stat` in the guest, so a host uid other than 1000 works (this also removes the
+  old "make sure your host uid is 1000" caveat).
+- Tried it with real bindfs 1.14.7 (apt-installed in the sandbox; /dev/fuse exists): root-created
+  nested dirs/files and a root chown all landed as uid 1234 (the stand-in host user); the agent
+  (setpriv to 1000) edited and removed them.
+- `--chmod-filter=ug-s` and `u-s,g-s` did NOT strip setuid/setgid: bindfs's filter only covers rwx.
+  Accepted: such files are owned by the host user, so they grant nothing beyond that user. Documented.
+- `extension/workspace-share.ts` `ensureWorkspaceView()`: no-op if `/mnt/pi-share` isn't a
+  mountpoint; no-op if the view is already mounted; exits 4 if bindfs is missing, 5 if bindfs fails
+  → throws. The extension calls it on connect and after `/incus-restore` (a restore or reboot loses
+  the FUSE mount) and fails closed, since falling back would mean writing root-owned files to the
+  share, or silently working in a VM-local /workspace instead of the user's folder.
+  setup.ts calls it after cloud-init finishes.
+- System prompt now says the agent has passwordless sudo, and when a folder is shared, that files
+  there stay the user's.
+- Tests: two new setup tests drive the real script through the mock's exec with `mount --bind` as a
+  stand-in for the virtiofs mount (skip without bindfs/fuse). Units 30/30, e2e 5/5, tsc clean.
+- Not verified: bindfs on top of a real virtiofs mount inside a VM, and timing vs incus-agent's
+  share mount at boot (the extension mounts lazily at connect, after waitForAgent, which helps).
+- A harness `rm` guard blocked a `rm -rf $VAR` cleanup in my manual experiment; redid it with
+  literal paths, and used unlink/rmdir for the deletion-as-agent check.

@@ -11,6 +11,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkHost, createSandbox, defaultSetupOptions, parseSetupArgs } from "../extension/setup.ts";
+import { IncusClient } from "../extension/incus-client.ts";
+import { ensureWorkspaceView } from "../extension/workspace-share.ts";
 import { type MockIncus, startMockIncus } from "./mock-incus.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -146,7 +148,7 @@ test("create --share on existing objects: only the share is added", async () => 
 		const project = mock.host.projects["pi-agents"]!.config;
 		assert.equal(project["restricted.devices.disk"], "allow");
 		assert.equal(project["restricted.devices.disk.paths"], share);
-		assert.deepEqual(mock.instance.devices.workspace, { type: "disk", source: share, path: "/workspace" });
+		assert.deepEqual(mock.instance.devices.workspace, { type: "disk", source: share, path: "/mnt/pi-share" });
 	});
 });
 
@@ -205,4 +207,65 @@ test("CLI: node extension/setup.ts check", async () => {
 	const help = spawnSync(process.execPath, [setupCli, "--help"], { encoding: "utf8" });
 	assert.equal(help.status, 0);
 	assert.match(help.stdout, /node extension\/setup.ts create/);
+});
+
+const haveBindfs = spawnSync("sh", ["-c", "command -v bindfs && test -c /dev/fuse"]).status === 0;
+
+test("shared folder view: root-created files belong to the host owner, the agent can delete them", { skip: !haveBindfs && "needs bindfs and /dev/fuse" }, async () => {
+	const mock = await startMockIncus({ name: "pi-sandbox" });
+	const client = new IncusClient({ endpoint: mock.socketPath });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "share-view-"));
+	fs.chmodSync(dir, 0o755);
+	const share = path.join(dir, "share"); // the host folder as the guest sees it (virtiofs mount)
+	const view = path.join(dir, "workspace");
+	fs.mkdirSync(share);
+	fs.chownSync(share, 1234, 1234); // owned by the host user, who is not uid 1000
+	const paths = { share, view };
+	const sh = (cmd: string, user = 0) => client.execCapture("pi-sandbox", ["/bin/sh", "-c", cmd], { user, group: user, environment: { PATH: "/usr/bin:/bin" } });
+	try {
+		// Not a mount point: no share, nothing mounted.
+		assert.equal(await ensureWorkspaceView(client, "pi-sandbox", { uid: 1000, gid: 1000 }, paths), false);
+		assert.equal(spawnSync("mountpoint", ["-q", view]).status, 1);
+
+		assert.equal(spawnSync("mount", ["--bind", share, share]).status, 0);
+		assert.equal(await ensureWorkspaceView(client, "pi-sandbox", { uid: 1000, gid: 1000 }, paths), true);
+		assert.equal(await ensureWorkspaceView(client, "pi-sandbox", { uid: 1000, gid: 1000 }, paths), true, "idempotent");
+
+		// As guest root (sudo): nested dirs, a file, an attempted chown to root.
+		assert.equal((await sh(`mkdir -p ${view}/node_modules/x && echo 1 > ${view}/node_modules/x/f && chown -R 0:0 ${view}/node_modules`)).exitCode, 0);
+		// As the agent.
+		assert.equal((await sh(`echo 2 > ${view}/notes.txt`, 1000)).exitCode, 0);
+		for (const p of ["node_modules", "node_modules/x", "node_modules/x/f", "notes.txt"]) {
+			const st = fs.statSync(path.join(share, p));
+			assert.deepEqual([st.uid, st.gid], [1234, 1234], `${p} is owned by the host user`);
+			assert.equal(fs.statSync(path.join(view, p)).uid, 1000, `${p} looks like the agent's own`);
+		}
+		// The agent (no sudo) can remove what root created.
+		const rm = await sh(`rm -r ${view}/node_modules`, 1000);
+		assert.equal(rm.exitCode, 0, rm.stderr);
+		assert.equal(fs.existsSync(path.join(share, "node_modules")), false);
+	} finally {
+		spawnSync("umount", [view]);
+		spawnSync("umount", [share]);
+		client.close();
+		await mock.close();
+	}
+});
+
+test("shared folder view: fails closed when the view cannot be mounted", { skip: !haveBindfs && "needs bindfs and /dev/fuse" }, async () => {
+	const mock = await startMockIncus({ name: "pi-sandbox" });
+	const client = new IncusClient({ endpoint: mock.socketPath });
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "share-view-"));
+	const share = path.join(dir, "share");
+	const view = path.join(dir, "workspace");
+	fs.mkdirSync(share);
+	fs.writeFileSync(view, "a file where the mount point should be");
+	try {
+		assert.equal(spawnSync("mount", ["--bind", share, share]).status, 0);
+		await assert.rejects(ensureWorkspaceView(client, "pi-sandbox", { uid: 1000, gid: 1000 }, { share, view }), /could not mount/);
+	} finally {
+		spawnSync("umount", [share]);
+		client.close();
+		await mock.close();
+	}
 });

@@ -30,6 +30,7 @@ import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { IncusClient } from "./incus-client.ts";
+import { ensureWorkspaceView } from "./workspace-share.ts";
 import { checkHost, connectionFromEnv, createSandbox, defaultSetupOptions, formatChecks, parseSetupArgs, usageHint } from "./setup.ts";
 import {
 	baseEnvironment,
@@ -81,6 +82,7 @@ export default function (pi: ExtensionAPI) {
 	let devboxEnvFile: string | undefined; // guest path of cached `devbox shellenv` output
 	let devboxRefresh: Promise<void> | undefined;
 	let instanceType = "instance"; // "virtual-machine" or "container"
+	let sharedFolder = false; // /workspace is a bindfs view of a shared host folder
 	// Set by /incus-setup: the VM it created, used for the rest of this session.
 	let override: { instance: string; project: string } | undefined;
 
@@ -124,6 +126,7 @@ export default function (pi: ExtensionAPI) {
 			await client.setState(cfg.instance, "start");
 		}
 		await client.waitForAgent(cfg.instance);
+		await mountView(client, cfg.instance, cfg);
 
 		if (truthy(process.env.PI_INCUS_SNAPSHOT_ON_START, false)) {
 			const snap = `pi-${new Date().toISOString().replace(/[:.]/g, "-")}`;
@@ -145,6 +148,15 @@ export default function (pi: ExtensionAPI) {
 		ctx?.ui.notify(`Incus: tools run in ${inst.type} "${cfg.instance}" at ${cfg.guestCwd} as ${cfg.user}`, "info");
 		if (process.env.PI_INCUS_DEVBOX !== "off") devboxRefresh = refreshDevbox(t, ctx);
 		return t;
+	}
+
+	/** Mount the /workspace view of a shared host folder (after boot or restore); fail closed if it can't be. */
+	async function mountView(client: IncusClient, instance: string, agent: { uid: number; gid: number }): Promise<void> {
+		try {
+			sharedFolder = await ensureWorkspaceView(client, instance, agent);
+		} catch (e) {
+			throw new Error(`pi-incus: ${(e as Error).message}`);
+		}
 	}
 
 	function ensure(ctx?: ExtensionContext): Promise<IncusTarget> {
@@ -274,6 +286,10 @@ export default function (pi: ExtensionAPI) {
 		const note =
 			`All tools (read, write, edit, bash) run inside the Incus ${instanceType} "${t.instance}" ` +
 			`as user ${t.user}, not on the user's computer. Paths refer to the guest filesystem. ` +
+			(t.uid === 0 ? "" : "You have passwordless sudo for system changes (apt install, /etc, services). ") +
+			(sharedFolder
+				? "/workspace is a folder shared from the user's computer: files created there belong to the user's own account even with sudo, and only /workspace is shared. "
+				: "") +
 			"You may install what you need inside it" +
 			(devboxEnvFile
 				? "; project tools come from devbox.json in the working directory (add packages there, e.g. `devbox add go@1.23`)."
@@ -323,6 +339,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			await t.client.restoreSnapshot(t.instance, name);
 			await t.client.waitForAgent(t.instance);
+			await mountView(t.client, t.instance, t);
 			ctx.ui.notify(`Incus: restored ${name}`, "info");
 		},
 	});

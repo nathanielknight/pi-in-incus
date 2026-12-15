@@ -15,8 +15,10 @@
  *   - project  pi-agents   restricted, with instance/CPU/memory/disk limits, snapshots allowed
  *   - ACL      pi-egress   egress: reject private/link-local/CGNAT ranges, allow DNS, HTTP(S), SSH
  *   - profile  pi-agent    4 CPU, 8 GiB, 40 GiB root, filtered NIC with the ACL, cloud-init.yaml
- *   - VM       pi-sandbox  images:ubuntu/24.04/cloud, optional /workspace share
- * then waits for cloud-init's ready marker and takes a `clean-base` snapshot.
+ *   - VM       pi-sandbox  images:ubuntu/24.04/cloud, optional host folder share
+ * then waits for cloud-init's ready marker and takes a `clean-base` snapshot. A shared folder is
+ * attached at /mnt/pi-share and the agent works in a bindfs view of it at /workspace, so files
+ * created with sudo still belong to the host user (see workspace-share.ts).
  *
  * No dependency on pi, so it also works before pi is installed.
  */
@@ -25,11 +27,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IncusClient, type IncusConnectionOptions, IncusError } from "./incus-client.ts";
+import { ensureWorkspaceView, SHARE_MOUNT } from "./workspace-share.ts";
 
 export interface SetupOptions {
 	instance: string;
 	project: string;
-	/** Host directory to share into the VM at /workspace. Default: none (VM-local workspace). */
+	/** Host directory to share into the VM (seen at /workspace). Default: none (VM-local workspace). */
 	share?: string;
 	/** Storage pool for the root disk. Default: "default" if it exists, else the first pool. */
 	pool?: string;
@@ -323,7 +326,7 @@ export function profileDefinition(opts: SetupOptions, pool: string) {
 	};
 }
 
-const shareDevice = (share: string) => ({ type: "disk", source: share, path: "/workspace" });
+const shareDevice = (share: string) => ({ type: "disk", source: share, path: SHARE_MOUNT });
 
 // ---------------------------------------------------------------- create
 
@@ -430,7 +433,7 @@ export async function createSandbox(
 		} else {
 			done(`VM ${opts.instance}`, false);
 			if (opts.share && !inst.devices?.workspace) {
-				log(`adding /workspace share of ${opts.share}`);
+				log(`adding share of ${opts.share}`);
 				await op(await proj.json("PATCH", instPath, { devices: { ...(inst.devices ?? {}), workspace: shareDevice(opts.share) } }));
 			}
 		}
@@ -461,6 +464,11 @@ export async function createSandbox(
 				log(`still provisioning (${Math.round((Date.now() - start) / 1000)}s)`);
 			}
 			await new Promise((r) => setTimeout(r, opts.readyTimeoutMs < 60_000 ? 200 : 5000));
+		}
+
+		// The agent account from cloud-init.yaml.
+		if (await ensureWorkspaceView(proj, opts.instance, { uid: 1000, gid: 1000 })) {
+			log(`mounted /workspace: a view of ${opts.share ?? "the shared folder"} where new files belong to its host owner`);
 		}
 
 		if ((await proj.listSnapshots(opts.instance)).includes(opts.snapshot)) {
