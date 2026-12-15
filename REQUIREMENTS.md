@@ -36,11 +36,12 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 | `restricted` | `true` | Turns on the restrictions below. |
 | `restricted.virtual-machines.lowlevel` | `block` | No `raw.qemu` and similar keys, which are host escape hatches. |
 | `restricted.containers.privilege` | `unprivileged` | In case someone creates containers there. |
-| `restricted.devices.disk` | `managed`, or `allow` plus `restricted.devices.disk.paths=<one dir>` | Stops the agent's credentials from mounting arbitrary host paths. |
+| `restricted.devices.disk` + `restricted.devices.disk.paths` | `allow` + the allowed roots (`--allow`, default your home directory) | Project directories are mounted into their VMs, but only from under these roots; a client using this project can't mount anything else from the host. |
 | `restricted.devices.nic` | `managed` | Only managed networks. |
 | `restricted.networks.access` | `incusbr0` | Pins the network. |
 | `restricted.snapshots` | `allow` | **Default is `block`** in a restricted project. Without this, `/incus-snapshot`, `/incus-restore` and `PI_INCUS_SNAPSHOT_ON_START` fail. |
-| `limits.instances`, `limits.cpu`, `limits.memory`, `limits.disk` | e.g. 4 / 8 / 16GiB / 200GiB | Stops a runaway agent from exhausting the host. |
+| `limits.instances` | `20` | One VM per project directory plus the template. |
+| `limits.cpu`, `limits.memory`, `limits.disk` | **unset** | Incus sums the *configured* limits of every instance in the project, stopped ones included, so with per-project VMs these would cap the number of projects (8 CPUs = two 4-CPU VMs). Per-VM limits are in the profile instead (§4.1 V6). |
 
 ## 4. The VM
 
@@ -51,7 +52,8 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 | V1 | `incus-agent` must be running in the guest: **every** files and exec call goes through it. Images from `images:` include it. For custom images, install the agent and its systemd unit, or rely on the `agent:config` drive. | MUST |
 | V2 | The guest needs `/bin/sh`, `/proc`, `tr`, `grep` and `kill`, which the process-tree sweep uses on timeout or abort. It should have `bash`; the extension probes for it and falls back to `sh`. | MUST / SHOULD |
 | V3 | Use a `/cloud` image variant (e.g. `images:ubuntu/24.04/cloud`) so that `cloud-init.user-data` is applied. | SHOULD |
-| V4 | Readiness: a VM reports `Running` long before its agent answers. The extension polls `exec /bin/true` for up to 120 s, and the setup command waits for the `/var/lib/pi-agent-ready` marker that cloud-init writes at the end. | MUST (handled) |
+| V4 | Readiness: a VM reports `Running` long before its agent answers. The extension polls `exec /bin/true` (up to 120 s, 300 s for a new clone), the setup command waits for the `/var/lib/pi-agent-ready` marker that cloud-init writes at the end, and a new clone waits for `cloud-init status --wait`. | MUST (handled) |
+| V7 | Clones re-run cloud-init (a copy gets a new instance id), so every step of `cloud-init.yaml` must be idempotent and cheap the second time: Nix and devbox installs are skipped if present, `package_upgrade` is off. | MUST (handled) |
 | V5 | `security.secureboot=true` works for Ubuntu. Some other distros need `false`. | MAY |
 | V6 | Size: start with `limits.cpu=4`, `limits.memory=8GiB` and a 40 GiB root disk. Compiling Rust or C++ wants more memory. Nix builds without a binary-cache hit want more of everything. | SHOULD |
 
@@ -60,19 +62,30 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 | # | Requirement | Level |
 |---|---|---|
 | A1 | Create a non-root user that commands run as, and that owns new files. The defaults are `agent`, uid/gid 1000, home `/home/agent`, overridable with `PI_INCUS_USER/UID/GID/HOME`. The files API itself runs as root in the guest, so the extension checks write permission itself (owner/group/other mode bits only; ACLs and supplementary groups are ignored). | MUST |
-| A2 | `/workspace` (or `PI_INCUS_WORKDIR`) must be writable by that user. The extension creates it if missing. | MUST |
+| A2 | The project directory, mounted at its host path, must be writable by that user. The bindfs view shows every file in it as the agent's (S3 below). | MUST (handled) |
 | A3 | **Passwordless sudo** (the default in `cloud-init.yaml`), so the agent can `apt install`, edit `/etc` and run services. The VM stays the boundary: the egress ACL and NIC filtering are enforced on the host, so guest root can't bypass them; a broken guest is undone by `/incus-restore`. The agent still runs as uid 1000, not root, so files it creates are its own and sudo is a deliberate step. Devbox and Nix still need no sudo for project tools. | MUST (handled) |
-| A4 | Give the agent a git identity (`~/.gitconfig`) and `safe.directory=/workspace`. | SHOULD |
+| A4 | Give the agent a git identity (`~/.gitconfig`). `safe.directory=*`: the project's path varies per VM. | SHOULD |
 
-### 4.3 Workspace modes
+### 4.3 The project directory
 
-| Mode | How | Pros | Cons |
-|---|---|---|---|
-| **VM-local** (recommended) | `/workspace` lives in the VM. The agent clones the repo; you pull its results with `git` (push a branch) or `incus file pull -r`. | Strongest isolation: the agent cannot touch host files. Snapshots cover code and environment together. | You need a sync step. The agent needs repo credentials, so use a deploy key or fine-grained token scoped to one repo. |
-| Shared directory | `setup.ts create --share <host dir>`: a virtiofs disk device at `/mnt/pi-share`, and `/workspace` as a **bindfs view** of it (`extension/workspace-share.ts`, mounted by the extension at every connect and restore) | Edits show up live in your editor. Same feel as running pi locally. | The agent can modify or delete host files in that directory, and snapshots don't cover them. The project needs `restricted.devices.disk=allow` plus `.paths`. See S1–S3 below. |
-| Copy-in / copy-out | `incus file push -r` at the start and `incus file pull -r` at the end | Simple and explicit. | Easy to forget, and the two sides drift. |
+pi's cwd is the project. Its VM gets it as a virtiofs disk device (`project`, `source=<cwd>`,
+`path=/mnt/pi-share`), and the extension mounts a bindfs view of it **at the cwd's own path**
+(`extension/project-vm.ts`, `extension/workspace-share.ts`), at every connect and after every
+restore. So the agent works on your files at the paths you know, as with stock pi:
 
-**Shared directory and sudo.** virtiofs passes raw uids through, and Incus can't remap them for VMs
+| # | Requirement | How |
+|---|---|---|
+| P1 | One VM per project directory, reused across sessions. | Name `pi-<dirname>-<hash of realpath>`; `user.pi.project-dir` records the owner directory, and using the VM for another directory is refused. |
+| P2 | New VMs are fast and identical. | Copy of `pi-template/clean-base` (copy-on-write on ZFS/btrfs), then the clone's own `clean-base` snapshot. |
+| P3 | The mount can't hide the guest's own files. | `/`, top-level directories and anything under `/etc`, `/usr`, `/var`, `/nix`, `/root`, the agent's home, … are refused. |
+| P4 | Only directories you allowed can be mounted. | `restricted.devices.disk.paths` on the project (§3). |
+| P5 | No silent fallback. | If the template is missing or the directory isn't mounted, the tools refuse to run. |
+
+Trade-offs, as with stock pi: the agent can change or delete files in the project directory, and VM
+snapshots don't cover them, so commit before risky work. For stronger isolation, start pi in an
+empty directory and let the agent clone the repository inside the VM, then pull its branch.
+
+**The project directory and sudo.** virtiofs passes raw uids through, and Incus can't remap them for VMs
 (the disk device's `shift` option is containers-only). Without a remap, anything the agent creates
 with sudo (`sudo npm install`, a root-run build, `sudo mkdir`) would land on the host owned by root,
 and you could no longer edit or delete it. The bindfs view fixes that in the guest:
@@ -81,7 +94,7 @@ and you could no longer edit or delete it. The bindfs view fixes that in the gue
 |---|---|---|
 | S1 | New files and directories in the share belong to the share's host owner, whoever creates them, root included. | `--create-for-user/--create-for-group` = owner of `/mnt/pi-share` (read in the guest, so any host uid works, not just 1000) |
 | S2 | Ownership can't be changed to root later. | `--chown-ignore --chgrp-ignore` |
-| S3 | The agent can edit and delete everything in `/workspace` without sudo. | `--force-user/--force-group` = the agent |
+| S3 | The agent can edit and delete everything in the project without sudo. | `--force-user/--force-group` = the agent |
 
 Tested with real bindfs 1.14.7 (`test/setup.test.ts`): a root-created `node_modules` tree and a
 `chown -R 0:0` landed as the host owner and the agent (no sudo) deleted it. Two caveats:
@@ -91,7 +104,8 @@ Tested with real bindfs 1.14.7 (`test/setup.test.ts`): a root-created `node_modu
   are owned by you, so they can only gain your own privileges.
 
 If the view can't be mounted (bindfs missing, say), the extension refuses to run rather than let
-the agent write to the raw share or to a VM-local `/workspace` that isn't your folder.
+the agent write to the raw share. bindfs on FUSE 2 needs `nonempty` for a non-empty mount point;
+FUSE 3 rejects that option, so it's added only when FUSE asks for it.
 
 ### 4.4 Network
 
@@ -113,9 +127,9 @@ the agent write to the raw share or to a VM-local `/workspace` that isn't your f
 | # | Requirement | Level |
 |---|---|---|
 | L1 | Take a `clean-base` snapshot after provisioning so you can always get back to a known state. | SHOULD |
-| L2 | `PI_INCUS_SNAPSHOT_ON_START=1` snapshots before each pi session, and `/incus-snapshot` creates one at any point. `/incus-restore <name>` undoes an agent's mess, though not changes in a shared host directory. | SHOULD |
+| L2 | `PI_INCUS_SNAPSHOT_ON_START=1` snapshots before each pi session, and `/incus-snapshot` creates one at any point. `/incus-restore <name>` undoes an agent's mess in that project's VM, though not changes in the project directory itself (use git). | SHOULD |
 | L3 | Set `snapshots.schedule` / `snapshots.expiry` / `snapshots.pattern` on the profile (hourly, kept 1 day) as a safety net. | MAY |
-| L4 | For parallel agents, `incus copy pi-base pi-task-123`. A golden VM plus copy-on-write storage gives a fresh VM per task in seconds. `--ephemeral` copies are deleted when they stop. | MAY |
+| L4 | Per-project VMs are clones of `pi-template` (implemented). Unused ones stay on disk until you `incus --project pi-agents delete` them; they're not stopped automatically either. After changing `cloud-init.yaml`, rebuild the template and delete the project VMs you want re-cloned. | SHOULD |
 
 ---
 
@@ -181,15 +195,15 @@ certificate and the per-repository devbox files stay manual.
 ```
 [ ] /dev/kvm on the host; `incus info` lists virtual-machines
 [ ] incus >= 6.0, storage pool with ≥ 50 GiB free
-[ ] project pi-agents (restricted, snapshots allowed, limits set)
+[ ] project pi-agents (restricted, snapshots allowed, allowed roots, max 20 VMs)
 [ ] ACL pi-egress on the NIC; MAC/IP filtering and port isolation
 [ ] profile pi-agent: 4 CPU / 8 GiB / 40 GiB root, cloud-init user-data
 [ ] VM from images:ubuntu/24.04/cloud --vm; cloud-init done (/var/lib/pi-agent-ready)
-[ ] user agent (1000:1000) with passwordless sudo, /workspace owned by agent, git identity
-[ ] with a shared folder: bindfs in the guest, /workspace mounted as the view of /mnt/pi-share
+[ ] user agent (1000:1000) with passwordless sudo, git identity, bindfs installed
+[ ] template pi-template with a clean-base snapshot, stopped
+[ ] project directories under an allowed root (setup --allow)
 [ ] Nix (multi-user) + devbox installed and pre-warmed as agent
-[ ] clean-base snapshot
 [ ] restricted TLS client certificate for pi (or accept the root-equivalent unix socket)
 [ ] repo's devbox.json + devbox.lock committed
-[ ] pi -e ./extension --incus <vm>  →  /incus shows the instance, user, cwd and devbox env
+[ ] cd <project> && pi -e ./extension  →  /incus shows the project VM, mount, user and devbox env
 ```

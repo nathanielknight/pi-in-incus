@@ -9,5 +9,5 @@
 		"skipLibCheck": true,
 		"types": ["node"]
 	},
-	"include": ["extension/*.ts", "test/mock-incus.ts", "test/ops.test.ts", "test/setup.test.ts"]
+	"include": ["extension/*.ts", "test/mock-incus.ts", "test/ops.test.ts", "test/setup.test.ts", "test/project-vm.test.ts"]
 }

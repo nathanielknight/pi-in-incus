@@ -3,7 +3,7 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"test": "node --test test/ops.test.ts test/setup.test.ts",
+		"test": "node --test test/ops.test.ts test/setup.test.ts test/project-vm.test.ts",
 		"typecheck": "tsc -p tsconfig.json",
 		"setup": "node extension/setup.ts"
 	}

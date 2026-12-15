@@ -3,21 +3,24 @@
  *
  * The tools keep their names, schemas, prompts and TUI renderers; only their backends
  * (pi's pluggable *Operations) are swapped for implementations that call the Incus REST API.
- * Nothing the model does touches the host filesystem or spawns host processes.
+ * Nothing the model does spawns host processes or touches host files outside the project.
  *
- * Usage:
- *   pi -e /path/to/pi-incus-tools/extension --incus pi-sandbox
- *   PI_INCUS_INSTANCE=pi-sandbox pi -e /path/to/pi-incus-tools/extension
+ * Each project directory gets its own VM, cloned from a template on the first session there, with
+ * the directory mounted at the same path inside it. So pi works as usual: start it in your
+ * project, and the agent edits that project, but every command runs in the project's VM.
+ *
+ * Usage (after `/incus-setup` or `node extension/setup.ts create` once):
+ *   cd ~/code/myproject && pi -e /path/to/pi-incus-tools/extension
  *
  * Configuration (flag > environment variable > default):
- *   --incus / PI_INCUS_INSTANCE        instance name                      (required)
+ *   --incus / PI_INCUS_INSTANCE        VM name override       (default: pi-<dirname>-<hash of path>)
+ *   PI_INCUS_PROJECT                   Incus project          (default "pi-agents")
+ *   PI_INCUS_TEMPLATE                  VM to clone new project VMs from (default "pi-template")
  *   PI_INCUS_ENDPOINT                  unix socket path or https://host:8443
  *                                      (default $INCUS_SOCKET or /var/lib/incus/unix.socket)
- *   PI_INCUS_PROJECT                   Incus project                      (default "default")
  *   PI_INCUS_TLS_CERT / _KEY / _SERVER_CERT   client cert, key, pinned server cert (https only)
- *   PI_INCUS_WORKDIR                   working directory in the guest     (default /workspace)
- *   PI_INCUS_USER / _UID / _GID / _HOME  guest account for commands/files  (default agent/1000/1000/home/agent)
- *   PI_INCUS_AUTOSTART                 start a stopped instance           (default 1)
+ *   PI_INCUS_USER / _UID / _GID / _HOME  guest account for commands  (default agent/1000/1000/home/agent)
+ *   PI_INCUS_AUTOSTART                 start a stopped VM            (default 1)
  *   PI_INCUS_SNAPSHOT_ON_START         take a "pi-<timestamp>" snapshot   (default 0)
  *   PI_INCUS_DEVBOX                    auto | off: load devbox env when devbox.json exists (default auto)
  *   PI_INCUS_ENV                       extra guest env, "K=V,K2=V2"
@@ -27,10 +30,12 @@
  */
 
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { IncusClient } from "./incus-client.ts";
-import { ensureWorkspaceView } from "./workspace-share.ts";
+import { ensureProjectVm } from "./project-vm.ts";
+import { ensureWorkspaceView, SHARE_MOUNT } from "./workspace-share.ts";
 import { checkHost, connectionFromEnv, createSandbox, defaultSetupOptions, formatChecks, parseSetupArgs, usageHint } from "./setup.ts";
 import {
 	baseEnvironment,
@@ -65,7 +70,7 @@ function setStatus(ctx: ExtensionContext | undefined, text: string | undefined, 
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.registerFlag("incus", { description: "Incus instance to run read/write/edit/bash in", type: "string" });
+	pi.registerFlag("incus", { description: "Incus VM to run read/write/edit/bash in (default: one per project directory)", type: "string" });
 
 	// Host directory pi runs in; replaced by the session's cwd once a session starts.
 	let hostCwd = process.cwd();
@@ -82,26 +87,20 @@ export default function (pi: ExtensionAPI) {
 	let devboxEnvFile: string | undefined; // guest path of cached `devbox shellenv` output
 	let devboxRefresh: Promise<void> | undefined;
 	let instanceType = "instance"; // "virtual-machine" or "container"
-	let sharedFolder = false; // /workspace is a bindfs view of a shared host folder
-	// Set by /incus-setup: the VM it created, used for the rest of this session.
-	let override: { instance: string; project: string } | undefined;
+	const shareMount = () => process.env.PI_INCUS_SHARE_MOUNT || SHARE_MOUNT; // overridable for tests
 
-	function config(): Omit<IncusTarget, "client" | "shell"> & { endpoint?: string; project?: string } {
+	function config() {
 		const env = process.env;
-		const instance = override?.instance || (pi.getFlag("incus") as string | undefined) || env.PI_INCUS_INSTANCE;
-		if (!instance) {
-			// Fail closed: without a VM the tools refuse to run rather than fall back to the host.
-			throw new Error(
-				"pi-incus: no instance configured. Pass --incus <name>, set PI_INCUS_INSTANCE, or run /incus-setup to create a VM.",
-			);
-		}
 		const user = env.PI_INCUS_USER || "agent";
+		// The project directory, mounted at the same path in the guest.
+		const dir = fs.realpathSync(hostCwd);
 		return {
-			instance,
+			name: (pi.getFlag("incus") as string | undefined) || env.PI_INCUS_INSTANCE || undefined,
 			endpoint: env.PI_INCUS_ENDPOINT,
-			project: override?.project || env.PI_INCUS_PROJECT,
-			guestCwd: env.PI_INCUS_WORKDIR || "/workspace",
-			hostCwd,
+			project: env.PI_INCUS_PROJECT || "pi-agents",
+			template: env.PI_INCUS_TEMPLATE || undefined,
+			guestCwd: dir,
+			hostCwd: dir,
 			user,
 			uid: Number(env.PI_INCUS_UID ?? 1000),
 			gid: Number(env.PI_INCUS_GID ?? 1000),
@@ -112,51 +111,56 @@ export default function (pi: ExtensionAPI) {
 
 	async function connect(ctx?: ExtensionContext): Promise<IncusTarget> {
 		if (ctx?.cwd) hostCwd = ctx.cwd;
-		const cfg = config();
-		const client = new IncusClient({ ...connectionFromEnv(), endpoint: cfg.endpoint, project: cfg.project });
+		const { name, endpoint, project, template, ...cfg } = config();
+		const client = new IncusClient({ ...connectionFromEnv(), endpoint, project });
 		const status = (s: string) => setStatus(ctx, `Incus: ${s}`);
 
-		status(`connecting to ${cfg.instance}`);
-		const inst = await client.getInstance(cfg.instance);
-		if (inst.status !== "Running") {
-			if (!truthy(process.env.PI_INCUS_AUTOSTART, true)) {
-				throw new Error(`pi-incus: instance ${cfg.instance} is ${inst.status} (autostart disabled)`);
-			}
-			status(`starting ${cfg.instance}`);
-			await client.setState(cfg.instance, "start");
+		status("connecting");
+		let vm: Awaited<ReturnType<typeof ensureProjectVm>>;
+		try {
+			vm = await ensureProjectVm(client, {
+				dir: cfg.guestCwd,
+				name,
+				template,
+				agent: cfg,
+				autostart: truthy(process.env.PI_INCUS_AUTOSTART, true),
+				shareMount: shareMount(),
+				log: status,
+			});
+		} catch (e) {
+			client.close();
+			// Fail closed: without the project's VM the tools refuse to run rather than fall back to the host.
+			throw new Error(`pi-incus: ${(e as Error).message ?? e}`);
 		}
-		await client.waitForAgent(cfg.instance);
-		await mountView(client, cfg.instance, cfg);
 
 		if (truthy(process.env.PI_INCUS_SNAPSHOT_ON_START, false)) {
 			const snap = `pi-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 			status(`snapshot ${snap}`);
-			await client.createSnapshot(cfg.instance, snap);
+			await client.createSnapshot(vm.name, snap);
 		}
 
 		// Prefer bash; fall back to sh on minimal images.
-		const probe = await client.execCapture(cfg.instance, ["/bin/sh", "-c", "command -v bash || echo /bin/sh"]);
+		const probe = await client.execCapture(vm.name, ["/bin/sh", "-c", "command -v bash || echo /bin/sh"]);
 		const shell = probe.stdout.trim().split("\n")[0] || "/bin/sh";
 
-		instanceType = inst.type === "virtual-machine" ? "virtual machine" : inst.type;
-		const t: IncusTarget = { client, shell, ...cfg };
-		// Make sure the working directory exists and belongs to the agent.
-		await client.mkdirp(cfg.instance, cfg.guestCwd, { uid: cfg.uid, gid: cfg.gid });
-
+		instanceType = vm.type === "virtual-machine" ? "virtual machine" : vm.type;
+		const t: IncusTarget = { client, shell, instance: vm.name, ...cfg };
 		target = t;
-		status(`${cfg.instance}:${cfg.guestCwd} (${inst.type})`);
-		ctx?.ui.notify(`Incus: tools run in ${inst.type} "${cfg.instance}" at ${cfg.guestCwd} as ${cfg.user}`, "info");
+		status(`${vm.name} (${cfg.guestCwd})`);
+		ctx?.ui.notify(
+			vm.created
+				? `Incus: created VM "${vm.name}" for this project (a clone of the template); tools run there as ${cfg.user}`
+				: `Incus: tools run in VM "${vm.name}" as ${cfg.user}`,
+			"info",
+		);
 		if (process.env.PI_INCUS_DEVBOX !== "off") devboxRefresh = refreshDevbox(t, ctx);
 		return t;
 	}
 
-	/** Mount the /workspace view of a shared host folder (after boot or restore); fail closed if it can't be. */
-	async function mountView(client: IncusClient, instance: string, agent: { uid: number; gid: number }): Promise<void> {
-		try {
-			sharedFolder = await ensureWorkspaceView(client, instance, agent);
-		} catch (e) {
-			throw new Error(`pi-incus: ${(e as Error).message}`);
-		}
+	/** Re-mount the project view (a restore reboots the VM and drops the FUSE mount); fail closed. */
+	async function remountProject(t: IncusTarget): Promise<void> {
+		const mounted = await ensureWorkspaceView(t.client, t.instance, t, { share: shareMount(), view: t.guestCwd });
+		if (!mounted) throw new Error(`pi-incus: ${t.guestCwd} is no longer mounted in ${t.instance}`);
 	}
 
 	function ensure(ctx?: ExtensionContext): Promise<IncusTarget> {
@@ -287,9 +291,9 @@ export default function (pi: ExtensionAPI) {
 			`All tools (read, write, edit, bash) run inside the Incus ${instanceType} "${t.instance}" ` +
 			`as user ${t.user}, not on the user's computer. Paths refer to the guest filesystem. ` +
 			(t.uid === 0 ? "" : "You have passwordless sudo for system changes (apt install, /etc, services). ") +
-			(sharedFolder
-				? "/workspace is a folder shared from the user's computer: files created there belong to the user's own account even with sudo, and only /workspace is shared. "
-				: "") +
+			"The working directory is the user's project folder, shared from their computer at the same path: " +
+			"changes there are live on their side, and files you create there stay theirs even with sudo. " +
+			"Nothing outside it is shared; the rest of the VM is yours. " +
 			"You may install what you need inside it" +
 			(devboxEnvFile
 				? "; project tools come from devbox.json in the working directory (add packages there, e.g. `devbox add go@1.23`)."
@@ -308,9 +312,10 @@ export default function (pi: ExtensionAPI) {
 			const inst = await t.client.getInstance(t.instance);
 			ctx.ui.notify(
 				[
-					`Instance: ${t.instance} (${inst.type}, ${inst.status})`,
-					`Endpoint: ${t.client.endpoint}  project: ${t.client.project}`,
-					`Guest cwd: ${t.guestCwd}  user: ${t.user} (${t.uid}:${t.gid})  shell: ${t.shell}`,
+					`VM: ${t.instance} (${inst.type}, ${inst.status})  project: ${t.client.project}`,
+					`Endpoint: ${t.client.endpoint}`,
+					`Mounted: ${t.guestCwd} (same path as on this machine)`,
+					`User: ${t.user} (${t.uid}:${t.gid}, passwordless sudo)  shell: ${t.shell}`,
 					`Devbox env: ${devboxEnvFile ?? "none"}`,
 				].join("\n"),
 				"info",
@@ -339,7 +344,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			await t.client.restoreSnapshot(t.instance, name);
 			await t.client.waitForAgent(t.instance);
-			await mountView(t.client, t.instance, t);
+			await remountProject(t);
 			ctx.ui.notify(`Incus: restored ${name}`, "info");
 		},
 	});
@@ -353,7 +358,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 	pi.registerCommand("incus-setup", {
-		description: "Check the host for Incus and create the agent VM: /incus-setup [check] [name] [--share DIR] [--project P]",
+		description: "Check the host for Incus and create the VM template: /incus-setup [check] [--allow DIR,...] [--project P]",
 		handler: async (args, ctx) => {
 			let parsed: ReturnType<typeof parseSetupArgs>;
 			try {
@@ -363,7 +368,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const opts = defaultSetupOptions({
-				instance: (pi.getFlag("incus") as string | undefined) || process.env.PI_INCUS_INSTANCE,
+				template: process.env.PI_INCUS_TEMPLATE,
 				project: process.env.PI_INCUS_PROJECT,
 				...parsed.options,
 			});
@@ -376,7 +381,8 @@ export default function (pi: ExtensionAPI) {
 			const ok = await ctx.ui.confirm(
 				"Set up the Incus VM?",
 				(toCreate.length ? `Create ${toCreate.join(", ")}` : "Everything exists; start it, wait for provisioning") +
-					`, then snapshot ${opts.snapshot}. A new VM downloads an image and installs Nix and devbox (several minutes).`,
+					`, then snapshot ${opts.snapshot}. Building the template downloads an image and installs Nix and devbox ` +
+					"(several minutes); each project's VM is then a quick clone of it.",
 			);
 			if (!ok) return;
 
@@ -394,8 +400,12 @@ export default function (pi: ExtensionAPI) {
 				"info",
 			);
 
-			// Switch this session's tools to the new VM.
-			override = { instance: result.instance, project: result.project };
+			// Connect this session: clones the template for the current directory.
+			if (process.env.PI_INCUS_PROJECT && process.env.PI_INCUS_PROJECT !== result.project) {
+				ctx.ui.notify(`Set PI_INCUS_PROJECT=${result.project} to use this template.`, "warning");
+				return;
+			}
+			process.env.PI_INCUS_PROJECT = result.project;
 			target?.client.close();
 			target = undefined;
 			ready = undefined;

@@ -17,9 +17,11 @@ import { type MockIncus, startMockIncus } from "./mock-incus.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const setupCli = path.join(here, "../extension/setup.ts");
+// An allowed root that exists (the checks verify it).
+const codeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "code-root-"));
 
 async function withMock(fn: (mock: MockIncus, marker: string) => Promise<void>, opts: { exists?: boolean } = {}) {
-	const mock = await startMockIncus({ name: "pi-sandbox", status: "Stopped", exists: opts.exists ?? false });
+	const mock = await startMockIncus({ name: "pi-template", status: "Stopped", exists: opts.exists ?? false });
 	const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "setup-")), "pi-agent-ready");
 	// Simulate cloud-init: the ready marker appears a little after the first boot.
 	mock.instance.onStart = () => setTimeout(() => fs.writeFileSync(marker, ""), 300);
@@ -42,7 +44,8 @@ test("check: a healthy host passes and lists what would be created", async () =>
 			assert.equal(c[k]?.status, "ok", `${k}: ${c[k]?.detail}`);
 		}
 		assert.equal(c["project pi-agents"]?.detail, "will be created");
-		assert.equal(c["instance pi-sandbox"]?.detail, "will be created");
+		assert.equal(c["template pi-template"]?.detail, "will be created");
+		assert.equal(c["allowed directories"]?.status, "ok");
 		// Checks never write anything.
 		assert.equal(mock.host.bodies.length, 0);
 	});
@@ -78,17 +81,20 @@ test("check: missing socket, old version, no KVM, xtables, no bridge, low disk",
 	});
 });
 
-test("create: provisions project, ACL, profile and VM, waits for cloud-init, snapshots", async () => {
+test("create: provisions project, ACL, profile and template VM, waits for cloud-init, snapshots, stops it", async () => {
 	await withMock(async (mock, marker) => {
 		const log: string[] = [];
-		const opts = defaultSetupOptions({ readyMarker: marker });
+		const opts = defaultSetupOptions({ readyMarker: marker, allow: [codeRoot] });
 		const result = await createSandbox({ endpoint: mock.socketPath }, opts, (m) => log.push(m));
-		assert.deepEqual(result.created, ["project pi-agents", "ACL pi-egress", "profile pi-agent", "VM pi-sandbox", "snapshot clean-base"]);
+		assert.deepEqual(result.created, ["project pi-agents", "ACL pi-egress", "profile pi-agent", "template pi-template", "snapshot clean-base"]);
 		assert.deepEqual(result.kept, []);
 
 		const project = mock.host.projects["pi-agents"]!.config;
 		assert.equal(project.restricted, "true");
-		assert.equal(project["restricted.devices.disk"], "managed");
+		// Host directories may be mounted only from under the allowed roots.
+		assert.equal(project["restricted.devices.disk"], "allow");
+		assert.equal(project["restricted.devices.disk.paths"], codeRoot);
+		assert.equal(project["limits.cpu"], undefined, "no project-wide caps that count stopped VMs");
 		assert.equal(project["restricted.snapshots"], "allow");
 		assert.equal(project["restricted.networks.access"], "incusbr0");
 
@@ -121,11 +127,11 @@ test("create: provisions project, ACL, profile and VM, waits for cloud-init, sna
 			mode: "pull",
 		});
 
-		assert.equal(mock.instance.status, "Running");
+		assert.equal(mock.instance.status, "Stopped", "the template is only for cloning");
 		assert.deepEqual(mock.instance.snapshots, ["clean-base"]);
 		// The snapshot was taken only after cloud-init's marker existed.
-		const snapAt = mock.requests.findIndex((r) => r.startsWith("POST /1.0/instances/pi-sandbox/snapshots"));
-		const execs = mock.requests.slice(0, snapAt).filter((r) => r.startsWith("POST /1.0/instances/pi-sandbox/exec"));
+		const snapAt = mock.requests.findIndex((r) => r.startsWith("POST /1.0/instances/pi-template/snapshots"));
+		const execs = mock.requests.slice(0, snapAt).filter((r) => r.startsWith("POST /1.0/instances/pi-template/exec"));
 		assert.ok(execs.length >= 2, "waited for the agent and for the marker");
 		assert.ok(log.some((l) => l.includes("waiting for cloud-init")));
 
@@ -139,17 +145,20 @@ test("create: provisions project, ACL, profile and VM, waits for cloud-init, sna
 	});
 });
 
-test("create --share on existing objects: only the share is added", async () => {
+test("create --allow on an existing project: only the new directory is added", async () => {
 	await withMock(async (mock, marker) => {
-		await createSandbox({ endpoint: mock.socketPath }, defaultSetupOptions({ readyMarker: marker }));
-		const share = fs.mkdtempSync(path.join(os.tmpdir(), "share-"));
-		const result = await createSandbox({ endpoint: mock.socketPath }, defaultSetupOptions({ readyMarker: marker, share }));
+		await createSandbox({ endpoint: mock.socketPath }, defaultSetupOptions({ readyMarker: marker, allow: [codeRoot] }));
+		const extra = fs.mkdtempSync(path.join(os.tmpdir(), "allow-"));
+		const result = await createSandbox({ endpoint: mock.socketPath }, defaultSetupOptions({ readyMarker: marker, allow: [codeRoot, extra] }));
 		assert.deepEqual(result.created, []);
-		const project = mock.host.projects["pi-agents"]!.config;
-		assert.equal(project["restricted.devices.disk"], "allow");
-		assert.equal(project["restricted.devices.disk.paths"], share);
-		assert.deepEqual(mock.instance.devices.workspace, { type: "disk", source: share, path: "/mnt/pi-share" });
+		assert.equal(mock.host.projects["pi-agents"]!.config["restricted.devices.disk.paths"], `${codeRoot},${extra}`);
 	});
+});
+
+test("defaults: the template is pi-template and the home directory is the allowed root", () => {
+	const opts = defaultSetupOptions();
+	assert.equal(opts.template, "pi-template");
+	assert.deepEqual(opts.allow, [os.homedir()]);
 });
 
 test("create: an existing container under that name is refused", async () => {
@@ -177,8 +186,13 @@ test("create: cloud-init that never finishes times out with a hint", async () =>
 test("argument parsing (shared by the CLI and /incus-setup)", () => {
 	assert.deepEqual(parseSetupArgs([]), { command: "create", options: {} });
 	assert.deepEqual(parseSetupArgs(["check"]).command, "check");
-	assert.deepEqual(parseSetupArgs(["my-vm", "--project=p", "--share", "/src"]).options, { instance: "my-vm", project: "p", share: "/src" });
-	assert.throws(() => parseSetupArgs(["--share"]), /needs a value/);
+	assert.deepEqual(parseSetupArgs(["--template=t", "--project", "p", "--allow", "/a,/b", "--allow=/c"]).options, {
+		template: "t",
+		project: "p",
+		allow: ["/a", "/b", "/c"],
+	});
+	assert.throws(() => parseSetupArgs(["--allow"]), /needs a value/);
+	assert.throws(() => parseSetupArgs(["my-vm"]), /unknown argument/);
 	assert.throws(() => parseSetupArgs(["--bogus"]), /unknown argument/);
 });
 

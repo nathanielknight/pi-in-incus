@@ -2,9 +2,13 @@
 # Guest provisioning for a pi agent VM (Ubuntu 24.04 "cloud" image).
 # Applied as cloud-init.user-data of the pi-agent profile by setup.ts (`/incus-setup`).
 #
-# Produces: an `agent` user (uid/gid 1000, passwordless sudo) owning /workspace, a base toolchain,
+# Produces: an `agent` user (uid/gid 1000, passwordless sudo), a base toolchain, bindfs,
 # multi-user Nix (Determinate installer) and devbox. Project-specific tools come from each
 # repository's devbox.json, not from this file.
+#
+# This provisions the template VM (pi-template). Project VMs are clones of its clean-base snapshot;
+# a clone gets a new cloud-init instance id, so cloud-init runs again on its first boot. Every step
+# below is therefore idempotent and cheap the second time.
 
 users:
   - name: agent
@@ -19,7 +23,7 @@ users:
     sudo: "ALL=(ALL) NOPASSWD:ALL"
 
 package_update: true
-package_upgrade: true
+package_upgrade: false   # the template is fresh; clones would otherwise upgrade on first boot
 packages:
   - git
   - curl
@@ -32,7 +36,7 @@ packages:
   - file
   - procps            # ps/pkill, /proc tooling used by pi-incus's process sweep
   - unzip
-  - bindfs            # /workspace view of a shared host folder (new files owned by the host user)
+  - bindfs            # the project directory view (new files stay owned by the host user)
 
 write_files:
   # Non-interactive login shells (bash -lc) pick up Nix; the extension itself passes PATH explicitly.
@@ -55,15 +59,14 @@ write_files:
       [init]
         defaultBranch = main
       [safe]
-        directory = /workspace
+        # The project directory is mounted from the host (as a bindfs view owned by agent).
+        directory = *
 
 runcmd:
-  - [mkdir, -p, /workspace]
-  - [chown, "agent:agent", /workspace]
   # Multi-user Nix (needs systemd -> one reason to prefer a VM or a systemd container).
-  - [sh, -c, "curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install --no-confirm"]
+  - [sh, -c, "[ -e /nix/var/nix/profiles/default/bin/nix ] || curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install --no-confirm"]
   # devbox launcher; -f = no prompt.
-  - [sh, -c, "curl -fsSL https://get.jetify.com/devbox | bash -s -- -f"]
+  - [sh, -c, "command -v devbox >/dev/null || curl -fsSL https://get.jetify.com/devbox | bash -s -- -f"]
   # Pre-warm devbox's binary download as the agent user so first use is fast.
   - [su, -l, agent, -c, "devbox version"]
   # Signal for automation (setup.ts waits for this before taking the clean-base snapshot).

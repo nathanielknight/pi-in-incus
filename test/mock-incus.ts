@@ -7,7 +7,7 @@
  * protocol/client code and pi integration, NOT isolation.
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -32,7 +32,10 @@ export interface MockInstance {
 	restored: string[];
 	/** false until created with POST /1.0/instances. */
 	exists: boolean;
-	devices: Record<string, unknown>;
+	config: Record<string, string>;
+	devices: Record<string, Record<string, string>>;
+	/** Host paths bind-mounted for disk devices while running (with mountDisks). */
+	mounts: string[];
 	/** Called on every start (e.g. to simulate cloud-init writing its marker). */
 	onStart?: () => void;
 }
@@ -52,7 +55,10 @@ export interface MockHost {
 export interface MockIncus {
 	socketPath: string;
 	requests: string[];
+	/** The instance named in startMockIncus (pre-created unless exists: false). */
 	instance: MockInstance;
+	/** Every instance, by name, including ones created later (clones). */
+	instances: Map<string, MockInstance>;
 	host: MockHost;
 	close: () => Promise<void>;
 }
@@ -72,7 +78,18 @@ function opJson(op: Op) {
 	return { id: op.id, class: "websocket", status: op.status, status_code: op.statusCode, err: op.err, metadata: op.metadata };
 }
 
-export async function startMockIncus(opts: { name?: string; status?: string; exists?: boolean } = {}): Promise<MockIncus> {
+export interface MockOptions {
+	name?: string;
+	status?: string;
+	exists?: boolean;
+	/**
+	 * Bind-mount each disk device's source at its path while the instance runs, like incus-agent's
+	 * virtiofs mounts (needs root). Guest paths are host paths in this mock.
+	 */
+	mountDisks?: boolean;
+}
+
+export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus> {
 	const socketPath = `${fs.mkdtempSync(`${os.tmpdir()}/mock-incus-`)}/unix.socket`;
 	const requests: string[] = [];
 	const ops = new Map<string, Op>();
@@ -83,7 +100,24 @@ export async function startMockIncus(opts: { name?: string; status?: string; exi
 		snapshots: [],
 		restored: [],
 		exists: opts.exists ?? true,
+		config: {},
 		devices: {},
+		mounts: [],
+	};
+	const instances = new Map<string, MockInstance>([[instance.name, instance]]);
+	const mountDevices = (inst: MockInstance) => {
+		if (!opts.mountDisks || inst.status !== "Running") return;
+		for (const dev of Object.values(inst.devices)) {
+			if (dev.type !== "disk" || !dev.source || !dev.path || dev.path === "/" || inst.mounts.includes(dev.path)) continue;
+			fs.mkdirSync(dev.path, { recursive: true });
+			const r = spawnSync("mount", ["--bind", dev.source, dev.path]);
+			if (r.status !== 0) throw new Error(`mock mount ${dev.source} on ${dev.path}: ${r.stderr}`);
+			inst.mounts.push(dev.path);
+		}
+	};
+	const unmountDevices = (inst: MockInstance) => {
+		for (const p of inst.mounts.reverse()) spawnSync("umount", ["-l", p]);
+		inst.mounts = [];
 	};
 	const host: MockHost = {
 		server: {
@@ -325,11 +359,20 @@ export async function startMockIncus(opts: { name?: string; status?: string; exi
 			}
 			if (parts[1] === "instances" && !parts[2] && req.method === "POST") {
 				const body = await jsonBody();
-				if (instance.exists) return send(res, 409, errorBody(409, "Instance already exists"));
-				Object.assign(instance, { name: body.name, type: body.type, exists: true, status: "Stopped", devices: body.devices ?? {} });
+				const existing = instances.get(body.name);
+				if (existing?.exists) return send(res, 409, errorBody(409, "Instance already exists"));
+				let type = body.type;
+				if (body.source?.type === "copy") {
+					const [srcName, snap] = String(body.source.source).split("/");
+					const src = instances.get(srcName as string);
+					if (!src?.exists || (snap && !src.snapshots.includes(snap))) return notFound(res, "Source instance not found");
+					type = src.type;
+				}
+				const inst: MockInstance = existing ?? { name: body.name, status: "Stopped", type, snapshots: [], restored: [], exists: false, config: {}, devices: {}, mounts: [] };
+				Object.assign(inst, { type, exists: true, status: "Stopped", config: body.config ?? {}, devices: body.devices ?? {} });
+				instances.set(inst.name, inst);
 				return send(res, 202, doneOp());
 			}
-			if (parts[1] === "instances" && parts[2] && !instance.exists) return notFound(res, "Instance not found");
 			if (parts[1] === "operations" && parts[2]) {
 				const op = ops.get(parts[2]);
 				if (!op) return notFound(res, "Operation not found");
@@ -340,51 +383,47 @@ export async function startMockIncus(opts: { name?: string; status?: string; exi
 				return send(res, 200, sync(opJson(op)));
 			}
 			if (parts[1] === "instances" && parts[2]) {
-				if (parts[2] !== instance.name) return notFound(res, "Instance not found");
+				const inst = instances.get(parts[2]);
+				if (!inst?.exists) return notFound(res, "Instance not found");
 				const sub = parts[3];
 				if (!sub && req.method === "GET") {
-					return send(res, 200, sync({ name: instance.name, status: instance.status, type: instance.type, devices: instance.devices }));
+					return send(res, 200, sync({ name: inst.name, status: inst.status, type: inst.type, config: inst.config, devices: inst.devices }));
 				}
 				if (!sub && req.method === "PATCH") {
-					Object.assign(instance.devices, (await jsonBody()).devices ?? {});
+					const body = await jsonBody();
+					Object.assign(inst.config, body.config ?? {});
+					Object.assign(inst.devices, body.devices ?? {});
+					mountDevices(inst); // virtiofs hotplug
 					return send(res, 202, doneOp());
 				}
 				if (!sub && req.method === "PUT") {
 					const body = JSON.parse((await readBody(req)).toString("utf8")) as { restore?: string };
 					if (body.restore) {
-						if (!instance.snapshots.includes(body.restore)) return notFound(res, "Snapshot not found");
-						instance.restored.push(body.restore);
+						if (!inst.snapshots.includes(body.restore)) return notFound(res, "Snapshot not found");
+						inst.restored.push(body.restore);
 					}
-					const op = newOp();
-					op.status = "Success";
-					op.statusCode = 200;
-					op.finish();
-					ops.set(op.id, op);
-					return send(res, 202, { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) });
+					return send(res, 202, doneOp());
 				}
 				if (sub === "state" && req.method === "PUT") {
 					const body = JSON.parse((await readBody(req)).toString("utf8")) as { action: string };
-					instance.status = body.action === "stop" ? "Stopped" : "Running";
-					if (body.action === "start") instance.onStart?.();
-					const op = newOp();
-					op.status = "Success";
-					op.statusCode = 200;
-					op.finish();
-					ops.set(op.id, op);
-					return send(res, 202, { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) });
+					if (body.action === "stop") {
+						unmountDevices(inst);
+						inst.status = "Stopped";
+					} else {
+						inst.status = "Running";
+						mountDevices(inst);
+						if (body.action === "start") inst.onStart?.();
+					}
+					return send(res, 202, doneOp());
 				}
 				if (sub === "snapshots") {
-					if (req.method === "GET") return send(res, 200, sync(instance.snapshots.map((s) => `/1.0/instances/${instance.name}/snapshots/${s}`)));
+					if (parts[4]) return inst.snapshots.includes(parts[4]) ? send(res, 200, sync({ name: parts[4] })) : notFound(res, "Snapshot not found");
+					if (req.method === "GET") return send(res, 200, sync(inst.snapshots.map((s) => `/1.0/instances/${inst.name}/snapshots/${s}`)));
 					const body = JSON.parse((await readBody(req)).toString("utf8")) as { name: string };
-					instance.snapshots.push(body.name);
-					const op = newOp();
-					op.status = "Success";
-					op.statusCode = 200;
-					op.finish();
-					ops.set(op.id, op);
-					return send(res, 202, { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) });
+					inst.snapshots.push(body.name);
+					return send(res, 202, doneOp());
 				}
-				if (instance.status !== "Running") return send(res, 400, errorBody(400, "Instance is not running"));
+				if (inst.status !== "Running") return send(res, 400, errorBody(400, "Instance is not running"));
 				if (sub === "files") return handleFiles(req, res, url);
 				if (sub === "exec" && req.method === "POST") return handleExec(req, res);
 			}
@@ -418,9 +457,11 @@ export async function startMockIncus(opts: { name?: string; status?: string; exi
 		socketPath,
 		requests,
 		instance,
+		instances,
 		host,
 		close: () =>
 			new Promise<void>((r) => {
+				for (const inst of instances.values()) unmountDevices(inst);
 				for (const ws of wss.clients) ws.terminate();
 				wss.close();
 				server.closeAllConnections();

@@ -301,3 +301,54 @@ undeletable files in shared folders.
   share mount at boot (the extension mounts lazily at connect, after waitForAgent, which helps).
 - A harness `rm` guard blocked a `rm -rf $VAR` cleanup in my manual experiment; redid it with
   literal paths, and used unlink/rmdir for the deletion-as-agent check.
+
+## Per-project VMs, project directory mounted at the same path
+
+User wanted it as close to stock pi as possible: the cwd must be visible to the agent, and they
+asked whether VMs are per session or per project. Before this change: one VM for everything
+(`pi-sandbox`), `/workspace` VM-local unless `--share` fixed one folder at setup time. Chose (with
+the user) one VM per project directory, cloned from a template.
+
+Design:
+- `setup.ts` now builds `pi-template` (cloud-init → marker → `clean-base` → **stopped**). `--share`
+  became `--allow DIR,...`: the roots under which project dirs may be mounted
+  (`restricted.devices.disk=allow`, `restricted.devices.disk.paths=<roots>`), default `$HOME`.
+- Project limits: Incus sums the configured limits of all instances in a project, stopped ones
+  included, so `limits.cpu=8` + 4-CPU VMs would have allowed only two projects ever. Dropped the
+  project-wide cpu/memory/disk caps; `limits.instances=20`; per-VM limits stay in the profile.
+- `extension/project-vm.ts` (pi-free): name `pi-<slug>-<sha256(realpath)[:8]>` (valid Incus name,
+  ≤ 63 chars); `user.pi.project-dir` config records the owner dir (refuse a mismatch); on 404, check
+  the template's `clean-base` exists, then `POST /1.0/instances {source: {type: copy, source:
+  "pi-template/clean-base"}, devices: {project: {type: disk, source: <dir>, path: /mnt/pi-share}}}`;
+  existing VM without the device (e.g. `--incus NAME`) gets it PATCHed in; start; waitForAgent;
+  for a new clone `cloud-init status --wait` then its own `clean-base` snapshot; then the bindfs
+  view of /mnt/pi-share mounted at `<dir>` itself.
+- Same-path mount: guestCwd == hostCwd, so the prompt's `<cwd>`, AGENTS.md paths, compiler
+  errors etc. line up with the host. Directories that would cover guest system paths are refused
+  (`/`, top-level dirs, /etc, /usr, /var, /nix, /root, the agent's home, /mnt/pi-share).
+- cloud-init on clones: a copy gets a new cloud-init instance id (as far as I know Incus regenerates
+  it on copy), so per-instance modules re-run. Made runcmd idempotent (skip Nix/devbox installs if
+  present), set `package_upgrade: false`, and removed /workspace. `safe.directory = *`. Not verified
+  on the real image.
+- index.ts: no instance configuration needed any more; `PI_INCUS_WORKDIR` and the `/incus-setup`
+  override are gone; `PI_INCUS_TEMPLATE`, and `PI_INCUS_SHARE_MOUNT` (testing hook). Default project
+  is now `pi-agents`. `/incus-restore` re-mounts the view. The prompt says the cwd is the user's
+  folder, shared live, and that nothing else is shared.
+
+Mock: refactored to a map of instances (copy from `name/snapshot`, config, single-snapshot GET,
+PATCH config+devices). New `mountDisks` option bind-mounts disk devices at their path while an
+instance runs (incus-agent's virtiofs mounts, in effect), so the bindfs view runs for real in tests.
+
+Bugs found by the new tests:
+- bindfs 1.14.7 here is FUSE 2: "mountpoint is not empty". In a real VM the mount point is usually
+  empty, but not always. FUSE 3 allows non-empty and *rejects* `nonempty`, so the script retries
+  with `nonempty` only when the error mentions it.
+- With the retry in place, the "fails closed" test (mount point is a regular file) started passing
+  the mount: `mkdir -p` failed silently and bindfs happily mounted over the file. Added an explicit
+  `[ -d "$view" ]` check.
+- Left two mounts behind from that failing test run; unmounted by hand.
+
+Results: tsc clean; unit 37/37 (ops 20, setup 11, project-vm 6); e2e 5/5. The session e2e now
+asserts stock-pi behaviour (files in the cwd) plus VM provenance (host owner 1234 via the raw share,
+bash uid 1000, all execs to the project VM). Negative control: removing `--create-for-user/group`
+from the view makes 2 e2e assertions fail with uid 0, so the tests catch root-owned files.

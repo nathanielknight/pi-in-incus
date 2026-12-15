@@ -12,7 +12,7 @@ export interface IncusTarget {
 	client: IncusClient;
 	/** Instance name. */
 	instance: string;
-	/** Working directory inside the guest, e.g. /workspace. */
+	/** Working directory inside the guest (the project path, mounted at the same place as on the host). */
 	guestCwd: string;
 	/** Host working directory pi was started in (host paths under it are translated). */
 	hostCwd: string;

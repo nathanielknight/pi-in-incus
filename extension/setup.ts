@@ -3,22 +3,23 @@
  *
  * Used by the `/incus-setup` slash command and runnable on its own:
  *
- *   node extension/setup.ts check  [--instance pi-sandbox] [--project pi-agents] [--share DIR]
- *   node extension/setup.ts create [--instance pi-sandbox] [--project pi-agents] [--share DIR]
+ *   node extension/setup.ts check  [--allow DIR,...] [--project pi-agents] [--template pi-template]
+ *   node extension/setup.ts create [--allow DIR,...] [--project pi-agents] [--template pi-template]
  *                                  [--pool NAME] [--network incusbr0] [--image ubuntu/24.04/cloud]
  *                                  [--cloud-init FILE --ready-marker PATH]   (custom provisioning)
  *
  * The connection comes from the same variables as the extension (PI_INCUS_ENDPOINT, PI_INCUS_TLS_*).
  *
- * `create` makes whatever is missing, and leaves existing objects alone (apart from the one change
- * a --share needs on an existing project or instance):
- *   - project  pi-agents   restricted, with instance/CPU/memory/disk limits, snapshots allowed
- *   - ACL      pi-egress   egress: reject private/link-local/CGNAT ranges, allow DNS, HTTP(S), SSH
- *   - profile  pi-agent    4 CPU, 8 GiB, 40 GiB root, filtered NIC with the ACL, cloud-init.yaml
- *   - VM       pi-sandbox  images:ubuntu/24.04/cloud, optional host folder share
- * then waits for cloud-init's ready marker and takes a `clean-base` snapshot. A shared folder is
- * attached at /mnt/pi-share and the agent works in a bindfs view of it at /workspace, so files
- * created with sudo still belong to the host user (see workspace-share.ts).
+ * `create` makes whatever is missing, and leaves existing objects alone (apart from adding
+ * --allow directories to an existing project):
+ *   - project  pi-agents    restricted; host directories under --allow (default: your home
+ *                           directory) may be mounted into VMs; snapshots allowed
+ *   - ACL      pi-egress    egress: reject private/link-local/CGNAT ranges, allow DNS, HTTP(S), SSH
+ *   - profile  pi-agent     4 CPU, 8 GiB, 40 GiB root, filtered NIC with the ACL, cloud-init.yaml
+ *   - VM       pi-template  images:ubuntu/24.04/cloud, provisioned by cloud-init, snapshot
+ *                           `clean-base`, then stopped
+ * Project VMs are cloned from pi-template/clean-base by the extension (see project-vm.ts) the first
+ * time pi runs in a directory.
  *
  * No dependency on pi, so it also works before pi is installed.
  */
@@ -27,13 +28,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IncusClient, type IncusConnectionOptions, IncusError } from "./incus-client.ts";
-import { ensureWorkspaceView, SHARE_MOUNT } from "./workspace-share.ts";
+import os from "node:os";
+import { TEMPLATE_NAME } from "./project-vm.ts";
 
 export interface SetupOptions {
-	instance: string;
+	/** Name of the template VM that project VMs are cloned from. */
+	template: string;
 	project: string;
-	/** Host directory to share into the VM (seen at /workspace). Default: none (VM-local workspace). */
-	share?: string;
+	/** Host directories under which project directories may be mounted. Default: the home directory. */
+	allow: string[];
 	/** Storage pool for the root disk. Default: "default" if it exists, else the first pool. */
 	pool?: string;
 	network: string;
@@ -50,8 +53,9 @@ export const DEFAULT_CLOUD_INIT = fileURLToPath(new URL("./cloud-init.yaml", imp
 
 export function defaultSetupOptions(overrides: Partial<SetupOptions> = {}): SetupOptions {
 	const opts: SetupOptions = {
-		instance: "pi-sandbox",
+		template: TEMPLATE_NAME,
 		project: "pi-agents",
+		allow: [],
 		network: "incusbr0",
 		image: "ubuntu/24.04/cloud",
 		imageServer: "https://images.linuxcontainers.org",
@@ -62,7 +66,8 @@ export function defaultSetupOptions(overrides: Partial<SetupOptions> = {}): Setu
 	};
 	for (const [k, v] of Object.entries(overrides)) if (v !== undefined) (opts as unknown as Record<string, unknown>)[k] = v;
 	if (!opts.cloudInit) opts.cloudInit = fs.readFileSync(DEFAULT_CLOUD_INIT, "utf8");
-	if (opts.share) opts.share = path.resolve(opts.share);
+	if (!opts.allow?.length) opts.allow = [os.homedir()];
+	opts.allow = opts.allow.map((d) => path.resolve(d));
 	return opts;
 }
 
@@ -204,16 +209,14 @@ export async function checkHost(
 			add("network", "fail", `${opts.network} not found. Run \`incus admin init\` or pass --network.`);
 		}
 
-		if (opts.share) {
-			const isDir = fs.existsSync(opts.share) && fs.statSync(opts.share).isDirectory();
-			add(
-				"share",
-				isDir ? "warn" : "fail",
-				isDir
-					? `${opts.share} will be writable by the agent; snapshots don't cover it`
-					: `${opts.share} is not a directory (on the machine running this check)`,
-			);
-		}
+		const missingDirs = opts.allow.filter((d) => !(fs.existsSync(d) && fs.statSync(d).isDirectory()));
+		add(
+			"allowed directories",
+			missingDirs.length ? "fail" : "ok",
+			missingDirs.length
+				? `not directories (on the machine running this check): ${missingDirs.join(", ")}`
+				: `project directories under ${opts.allow.join(", ")} can be mounted into their VMs`,
+		);
 
 		// What already exists. Informational: create skips these.
 		const have = async (label: string, fn: () => Promise<unknown>) =>
@@ -224,19 +227,19 @@ export async function checkHost(
 		if (projectExists) {
 			await have(`profile ${PROFILE_NAME}`, () => proj.json("GET", `/1.0/profiles/${PROFILE_NAME}`));
 			try {
-				const inst = await proj.getInstance(opts.instance);
+				const inst = await proj.getInstance(opts.template);
 				add(
-					`instance ${opts.instance}`,
+					`template ${opts.template}`,
 					inst.type === "virtual-machine" ? "info" : "fail",
 					inst.type === "virtual-machine" ? `exists (${inst.status})` : `exists but is a ${inst.type}, not a virtual machine`,
 				);
 			} catch (e) {
 				if (!(e instanceof IncusError && e.status === 404)) throw e;
-				add(`instance ${opts.instance}`, "info", "will be created");
+				add(`template ${opts.template}`, "info", "will be created");
 			}
 		} else {
 			add(`profile ${PROFILE_NAME}`, "info", "will be created");
-			add(`instance ${opts.instance}`, "info", "will be created");
+			add(`template ${opts.template}`, "info", "will be created");
 		}
 	} catch (e) {
 		add("check", "fail", String((e as Error).message ?? e));
@@ -260,16 +263,15 @@ export function projectConfig(opts: SetupOptions): Record<string, string> {
 		"features.profiles": "true",
 		"features.storage.volumes": "true",
 		"features.networks": "false",
-		"limits.instances": "4",
-		"limits.cpu": "8",
-		"limits.memory": "16GiB",
-		"limits.disk": "200GiB",
+		// One VM per project directory, plus the template. Project-wide CPU/memory/disk limits would
+		// count stopped VMs too (Incus sums configured limits), so the per-VM limits live in the profile.
+		"limits.instances": "20",
 		restricted: "true",
 		"restricted.virtual-machines.lowlevel": "block",
 		"restricted.containers.privilege": "unprivileged",
-		// Only pool-backed disks, unless a host directory is shared (then only that path).
-		"restricted.devices.disk": opts.share ? "allow" : "managed",
-		...(opts.share ? { "restricted.devices.disk.paths": opts.share } : {}),
+		// Pool-backed disks, plus host directories under the allowed roots (the project mounts).
+		"restricted.devices.disk": "allow",
+		"restricted.devices.disk.paths": opts.allow.join(","),
 		"restricted.devices.nic": "managed",
 		"restricted.networks.access": opts.network,
 		// Restricted projects block snapshots by default; rollback is the point of the VM.
@@ -326,12 +328,10 @@ export function profileDefinition(opts: SetupOptions, pool: string) {
 	};
 }
 
-const shareDevice = (share: string) => ({ type: "disk", source: share, path: SHARE_MOUNT });
-
 // ---------------------------------------------------------------- create
 
 export interface SetupResult {
-	instance: string;
+	template: string;
 	project: string;
 	created: string[];
 	kept: string[];
@@ -353,7 +353,7 @@ export async function createSandbox(
 	const pool = report.pool;
 	const admin = new IncusClient({ ...conn, project: "default" });
 	const proj = new IncusClient({ ...conn, project: opts.project });
-	const result: SetupResult = { instance: opts.instance, project: opts.project, created: [], kept: [] };
+	const result: SetupResult = { template: opts.template, project: opts.project, created: [], kept: [] };
 	const done = (what: string, created: boolean) => {
 		(created ? result.created : result.kept).push(what);
 		log(`${created ? "created" : "exists "} ${what}`);
@@ -368,14 +368,13 @@ export async function createSandbox(
 		try {
 			const existing = (await admin.json<{ config: Record<string, string> }>("GET", projectPath)).metadata;
 			done(`project ${opts.project}`, false);
-			if (opts.share) {
-				const paths = (existing.config["restricted.devices.disk.paths"] ?? "").split(",").filter(Boolean);
-				if (existing.config.restricted === "true" && (existing.config["restricted.devices.disk"] !== "allow" || !paths.includes(opts.share))) {
-					log(`allowing ${opts.share} as a disk source in project ${opts.project}`);
-					await admin.json("PATCH", projectPath, {
-						config: { "restricted.devices.disk": "allow", "restricted.devices.disk.paths": [...paths, opts.share].join(",") },
-					});
-				}
+			const paths = (existing.config["restricted.devices.disk.paths"] ?? "").split(",").filter(Boolean);
+			const add = opts.allow.filter((d) => !paths.includes(d));
+			if (existing.config.restricted === "true" && (existing.config["restricted.devices.disk"] !== "allow" || add.length)) {
+				log(`allowing ${add.join(", ") || "host directories"} as disk sources in project ${opts.project}`);
+				await admin.json("PATCH", projectPath, {
+					config: { "restricted.devices.disk": "allow", "restricted.devices.disk.paths": [...paths, ...add].join(",") },
+				});
 			}
 		} catch (e) {
 			if (!(e instanceof IncusError && e.status === 404)) throw e;
@@ -409,7 +408,7 @@ export async function createSandbox(
 		}
 
 		// Instance
-		const instPath = `/1.0/instances/${encodeURIComponent(opts.instance)}`;
+		const instPath = `/1.0/instances/${encodeURIComponent(opts.template)}`;
 		let inst: { status: string; type: string; devices?: Record<string, unknown> } | undefined;
 		try {
 			inst = (await proj.json<{ status: string; type: string; devices?: Record<string, unknown> }>("GET", instPath)).metadata;
@@ -417,46 +416,41 @@ export async function createSandbox(
 			if (!(e instanceof IncusError && e.status === 404)) throw e;
 		}
 		if (!inst) {
-			log(`creating VM ${opts.instance} from ${opts.imageServer} ${opts.image} (the first download takes a while)`);
+			log(`creating VM ${opts.template} from ${opts.imageServer} ${opts.image} (the first download takes a while)`);
 			await op(
 				await proj.json("POST", "/1.0/instances", {
-					name: opts.instance,
+					name: opts.template,
 					type: "virtual-machine",
 					profiles: [PROFILE_NAME],
 					start: false,
 					source: { type: "image", alias: opts.image, server: opts.imageServer, protocol: "simplestreams", mode: "pull" },
-					devices: opts.share ? { workspace: shareDevice(opts.share) } : {},
 				}),
 			);
-			done(`VM ${opts.instance}`, true);
+			done(`template ${opts.template}`, true);
 			inst = { status: "Stopped", type: "virtual-machine" };
 		} else {
-			done(`VM ${opts.instance}`, false);
-			if (opts.share && !inst.devices?.workspace) {
-				log(`adding share of ${opts.share}`);
-				await op(await proj.json("PATCH", instPath, { devices: { ...(inst.devices ?? {}), workspace: shareDevice(opts.share) } }));
-			}
+			done(`template ${opts.template}`, false);
 		}
 
 		if (inst.status !== "Running") {
-			log(`starting ${opts.instance}`);
-			await proj.setState(opts.instance, "start");
+			log(`starting ${opts.template}`);
+			await proj.setState(opts.template, "start");
 		}
 		log("waiting for incus-agent");
-		await proj.waitForAgent(opts.instance, 300_000);
+		await proj.waitForAgent(opts.template, 300_000);
 
 		log(`waiting for cloud-init to finish (${opts.readyMarker}); first boot installs packages, Nix and devbox`);
 		const start = Date.now();
 		let lastLog = start;
 		for (;;) {
-			const res = await proj.execCapture(opts.instance, ["test", "-e", opts.readyMarker]);
+			const res = await proj.execCapture(opts.template, ["test", "-e", opts.readyMarker]);
 			if (res.exitCode === 0) break;
 			if (Date.now() - start > opts.readyTimeoutMs) {
-				const status = await proj.execCapture(opts.instance, ["cloud-init", "status", "--long"]).catch(() => undefined);
+				const status = await proj.execCapture(opts.template, ["cloud-init", "status", "--long"]).catch(() => undefined);
 				throw new Error(
 					`cloud-init did not finish within ${opts.readyTimeoutMs / 60_000} min.` +
 						(status ? `\n${(status.stdout + status.stderr).trim()}` : "") +
-						`\nInspect with: incus --project ${opts.project} exec ${opts.instance} -- cloud-init status --long`,
+						`\nInspect with: incus --project ${opts.project} exec ${opts.template} -- cloud-init status --long`,
 				);
 			}
 			if (Date.now() - lastLog >= 30_000) {
@@ -466,17 +460,15 @@ export async function createSandbox(
 			await new Promise((r) => setTimeout(r, opts.readyTimeoutMs < 60_000 ? 200 : 5000));
 		}
 
-		// The agent account from cloud-init.yaml.
-		if (await ensureWorkspaceView(proj, opts.instance, { uid: 1000, gid: 1000 })) {
-			log(`mounted /workspace: a view of ${opts.share ?? "the shared folder"} where new files belong to its host owner`);
-		}
-
-		if ((await proj.listSnapshots(opts.instance)).includes(opts.snapshot)) {
+		if ((await proj.listSnapshots(opts.template)).includes(opts.snapshot)) {
 			done(`snapshot ${opts.snapshot}`, false);
 		} else {
-			await proj.createSnapshot(opts.instance, opts.snapshot);
+			await proj.createSnapshot(opts.template, opts.snapshot);
 			done(`snapshot ${opts.snapshot}`, true);
 		}
+		// The template only exists to be cloned.
+		log(`stopping ${opts.template}`);
+		await proj.setState(opts.template, "stop");
 		return result;
 	} finally {
 		admin.close();
@@ -485,10 +477,11 @@ export async function createSandbox(
 }
 
 /** Shell lines that point a later pi session at the result. */
-export function usageHint(result: { instance: string; project: string }): string {
+export function usageHint(result: { project: string }): string {
 	return [
-		`PI_INCUS_PROJECT=${result.project} PI_INCUS_INSTANCE=${result.instance} pi -e <path-to>/extension`,
-		`Reset to the pristine VM: incus --project ${result.project} snapshot restore ${result.instance} clean-base`,
+		`cd <your project> && PI_INCUS_PROJECT=${result.project} pi -e <path-to>/extension`,
+		"The first session in a directory clones its own VM from the template (a few seconds plus boot).",
+		"Inside pi, /incus-restore clean-base resets that project's VM.",
 	].join("\n");
 }
 
@@ -502,14 +495,14 @@ export function connectionFromEnv(env: NodeJS.ProcessEnv = process.env): IncusCo
 	};
 }
 
-/** Parse `[check|create] [name] [--instance N] [--project P] [--share DIR] ...` (CLI and slash command). */
+/** Parse `[check|create] [--allow DIR,...] [--template T] [--project P] ...` (CLI and slash command). */
 export function parseSetupArgs(argv: string[]): { command: "check" | "create"; options: Partial<SetupOptions> } {
 	const options: Partial<SetupOptions> = {};
 	let command: "check" | "create" = "create";
 	const flags: Record<string, keyof SetupOptions> = {
-		"--instance": "instance",
+		"--template": "template",
 		"--project": "project",
-		"--share": "share",
+		"--allow": "allow",
 		"--pool": "pool",
 		"--network": "network",
 		"--image": "image",
@@ -522,11 +515,10 @@ export function parseSetupArgs(argv: string[]): { command: "check" | "create"; o
 		if (flags[flag]) {
 			const value = inline ?? argv[++i];
 			if (!value) throw new Error(`${flag} needs a value`);
-			(options as Record<string, string>)[flags[flag] as string] = value;
+			if (flag === "--allow") options.allow = [...(options.allow ?? []), ...value.split(",").filter(Boolean)];
+			else (options as Record<string, string>)[flags[flag] as string] = value;
 		} else if (a === "check" || a === "create") {
 			command = a;
-		} else if (!a.startsWith("-") && !options.instance) {
-			options.instance = a;
 		} else {
 			throw new Error(`unknown argument: ${a}`);
 		}
