@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/main/.schema/devbox.schema.json",
+  "packages": [
+    "nodejs@22",
+    "python@3.12",
+    "go@1.23",
+    "gh@latest"
+  ],
+  "env": {
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1"
+  },
+  "shell": {
+    "init_hook": [
+      "export PATH=\"$PWD/node_modules/.bin:$PATH\""
+    ],
+    "scripts": {
+      "test": "npm test"
+    }
+  }
+}

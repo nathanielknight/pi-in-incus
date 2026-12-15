@@ -1,0 +1,68 @@
+#cloud-config
+# Guest provisioning for a pi agent VM (Ubuntu 24.04 "cloud" image).
+# Applied via the pi-agent profile:  incus profile set pi-agent cloud-init.user-data - < cloud-init.yaml
+#
+# Produces: an unprivileged `agent` user (uid/gid 1000) owning /workspace, a base toolchain,
+# multi-user Nix (Determinate installer) and devbox. Project-specific tools come from each
+# repository's devbox.json, not from this file.
+
+users:
+  - name: agent
+    uid: "1000"
+    gecos: pi coding agent
+    shell: /bin/bash
+    homedir: /home/agent
+    lock_passwd: true
+    # No sudo by default. If the agent should be able to apt install, replace with:
+    #   sudo: "ALL=(ALL) NOPASSWD:ALL"
+    # (the VM, not sudo, is the security boundary; but see REQUIREMENTS.md §4).
+
+package_update: true
+package_upgrade: true
+packages:
+  - git
+  - curl
+  - ca-certificates
+  - xz-utils          # Nix installer
+  - build-essential
+  - ripgrep
+  - fd-find
+  - jq
+  - file
+  - procps            # ps/pkill, /proc tooling used by pi-incus's process sweep
+  - unzip
+
+write_files:
+  # Non-interactive login shells (bash -lc) pick up Nix; the extension itself passes PATH explicitly.
+  - path: /etc/profile.d/zz-pi-agent.sh
+    permissions: "0644"
+    content: |
+      if [ -e /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
+        . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+      fi
+      export DEVBOX_NO_PROMPT=1
+  # Git identity for commits made by the agent (override per project if wanted).
+  - path: /home/agent/.gitconfig
+    owner: agent:agent
+    permissions: "0644"
+    defer: true
+    content: |
+      [user]
+        name = pi agent
+        email = pi-agent@localhost
+      [init]
+        defaultBranch = main
+      [safe]
+        directory = /workspace
+
+runcmd:
+  - [mkdir, -p, /workspace]
+  - [chown, "agent:agent", /workspace]
+  # Multi-user Nix (needs systemd -> one reason to prefer a VM or a systemd container).
+  - [sh, -c, "curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install --no-confirm"]
+  # devbox launcher; -f = no prompt.
+  - [sh, -c, "curl -fsSL https://get.jetify.com/devbox | bash -s -- -f"]
+  # Pre-warm devbox's binary download as the agent user so first use is fast.
+  - [su, -l, agent, -c, "devbox version"]
+  # Signal for automation (setup-host.sh waits for this).
+  - [touch, /var/lib/pi-agent-ready]

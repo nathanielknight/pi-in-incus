@@ -1,0 +1,310 @@
+/**
+ * A tiny stand-in for incusd, for testing without KVM. Implements the subset of the Incus REST API
+ * the extension uses, with the same envelopes, headers and exec websocket framing as incusd
+ * (binary frames = data, close/empty text frame = EOF, control socket {"command":"signal"}).
+ *
+ * Guest paths map 1:1 to host paths and commands run as local processes, so this checks the
+ * protocol/client code and pi integration, NOT isolation.
+ */
+
+import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import { WebSocket, WebSocketServer } from "ws";
+
+interface Op {
+	id: string;
+	status: "Running" | "Success" | "Failure";
+	statusCode: number;
+	metadata: Record<string, unknown>;
+	err: string;
+	done: Promise<void>;
+	finish: () => void;
+}
+
+export interface MockIncus {
+	socketPath: string;
+	requests: string[];
+	instance: { name: string; status: string; type: string; snapshots: string[]; restored: string[] };
+	close: () => Promise<void>;
+}
+
+const sync = (metadata: unknown) => ({ type: "sync", status: "Success", status_code: 200, error_code: 0, error: "", operation: "", metadata });
+const errorBody = (code: number, error: string) => ({ type: "error", status: "", status_code: 0, error_code: code, error, metadata: null });
+
+function newOp(metadata: Record<string, unknown> = {}): Op {
+	let finish!: () => void;
+	const done = new Promise<void>((r) => {
+		finish = r;
+	});
+	return { id: randomUUID(), status: "Running", statusCode: 103, metadata, err: "", done, finish };
+}
+
+function opJson(op: Op) {
+	return { id: op.id, class: "websocket", status: op.status, status_code: op.statusCode, err: op.err, metadata: op.metadata };
+}
+
+export async function startMockIncus(opts: { name?: string; status?: string } = {}): Promise<MockIncus> {
+	const socketPath = `${fs.mkdtempSync(`${os.tmpdir()}/mock-incus-`)}/unix.socket`;
+	const requests: string[] = [];
+	const ops = new Map<string, Op>();
+	const instance = { name: opts.name ?? "pi-sandbox", status: opts.status ?? "Running", type: "virtual-machine", snapshots: [] as string[], restored: [] as string[] };
+	const execSessions = new Map<string, { secrets: Record<string, string>; conns: Record<string, WebSocket>; start: () => void }>();
+
+	const send = (res: http.ServerResponse, code: number, body: unknown, headers: Record<string, string> = {}) => {
+		const data = Buffer.from(JSON.stringify(body));
+		res.writeHead(code, { "Content-Type": "application/json", "Content-Length": data.length, ...headers });
+		res.end(data);
+	};
+	const notFound = (res: http.ServerResponse, what = "Not Found") => send(res, 404, errorBody(404, what));
+
+	const readBody = async (req: http.IncomingMessage) => {
+		const chunks: Buffer[] = [];
+		for await (const c of req) chunks.push(c as Buffer);
+		return Buffer.concat(chunks);
+	};
+
+	const fileHeaders = (st: fs.Stats, type: string) => ({
+		"X-Incus-uid": String(st.uid),
+		"X-Incus-gid": String(st.gid),
+		"X-Incus-mode": (st.mode & 0o7777).toString(8).padStart(4, "0"),
+		"X-Incus-type": type,
+	});
+
+	async function handleFiles(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+		const p = url.searchParams.get("path") ?? "";
+		if (!p.startsWith("/")) return send(res, 400, errorBody(400, "Path must be absolute"));
+		if (req.method === "GET" || req.method === "HEAD") {
+			let st: fs.Stats;
+			try {
+				st = fs.lstatSync(p);
+			} catch {
+				return notFound(res);
+			}
+			if (st.isSymbolicLink()) {
+				const target = Buffer.from(fs.readlinkSync(p));
+				res.writeHead(200, { ...fileHeaders(st, "symlink"), "Content-Type": "application/octet-stream", "Content-Length": target.length });
+				return res.end(req.method === "HEAD" ? undefined : target);
+			}
+			if (st.isDirectory()) {
+				const body = Buffer.from(JSON.stringify(sync(fs.readdirSync(p))));
+				res.writeHead(200, { ...fileHeaders(st, "directory"), "Content-Type": "application/json", "Content-Length": body.length });
+				return res.end(req.method === "HEAD" ? undefined : body);
+			}
+			res.writeHead(200, { ...fileHeaders(st, "file"), "Content-Type": "application/octet-stream", "Content-Length": st.size });
+			if (req.method === "HEAD") return res.end();
+			return fs.createReadStream(p).pipe(res);
+		}
+		if (req.method === "POST") {
+			const body = await readBody(req);
+			const type = (req.headers["x-incus-type"] as string) || "file";
+			const write = (req.headers["x-incus-write"] as string) || "overwrite";
+			const mode = req.headers["x-incus-mode"] ? Number.parseInt(req.headers["x-incus-mode"] as string, 8) : undefined;
+			const uid = req.headers["x-incus-uid"] ? Number(req.headers["x-incus-uid"]) : undefined;
+			const gid = req.headers["x-incus-gid"] ? Number(req.headers["x-incus-gid"]) : undefined;
+			if (!["overwrite", "append"].includes(write)) return send(res, 400, errorBody(400, `Bad file write mode: ${write}`));
+			try {
+				if (type === "directory") {
+					if (!fs.existsSync(p)) fs.mkdirSync(p, { mode: mode ?? 0o755 }); // not recursive, like incusd
+				} else {
+					const existed = fs.existsSync(p);
+					if (write === "append") fs.appendFileSync(p, body);
+					else fs.writeFileSync(p, body);
+					if (mode !== undefined) fs.chmodSync(p, mode);
+					else if (!existed) fs.chmodSync(p, 0o644);
+				}
+				if (uid !== undefined || gid !== undefined) fs.chownSync(p, uid ?? -1, gid ?? -1);
+			} catch (e) {
+				const code = (e as NodeJS.ErrnoException).code === "ENOENT" ? 404 : 500;
+				return send(res, code, errorBody(code, String((e as Error).message)));
+			}
+			return send(res, 200, sync({}));
+		}
+		return send(res, 405, errorBody(405, "method not allowed"));
+	}
+
+	async function handleExec(req: http.IncomingMessage, res: http.ServerResponse) {
+		const post = JSON.parse((await readBody(req)).toString("utf8")) as {
+			command: string[];
+			environment: Record<string, string>;
+			"wait-for-websocket": boolean;
+			interactive: boolean;
+			"record-output": boolean;
+			user: number;
+			group: number;
+			cwd: string;
+		};
+		if (post["record-output"] && post["wait-for-websocket"]) {
+			return send(res, 400, errorBody(400, `Cannot use "record-output" in combination with "wait-for-websocket"`));
+		}
+		const secrets = { "0": randomUUID(), "1": randomUUID(), "2": randomUUID(), control: randomUUID() };
+		const op = newOp({ fds: secrets });
+		ops.set(op.id, op);
+		const conns: Record<string, WebSocket> = {};
+		let started = false;
+		const start = () => {
+			if (started || !["0", "1", "2"].every((k) => conns[k])) return;
+			started = true;
+			let child: ChildProcess;
+			try {
+				child = spawn(post.command[0] as string, post.command.slice(1), {
+					cwd: post.cwd || "/",
+					env: post.environment,
+					uid: post.user,
+					gid: post.group,
+					stdio: ["pipe", "pipe", "pipe"],
+				});
+			} catch (e) {
+				op.status = "Failure";
+				op.statusCode = 400;
+				op.err = String(e);
+				op.finish();
+				return;
+			}
+			child.on("error", (e) => {
+				op.status = "Failure";
+				op.statusCode = 400;
+				op.err = String(e);
+				op.finish();
+			});
+			// stdin: binary frames = data; text frame or close = EOF
+			conns["0"]?.on("message", (data: Buffer, isBinary: boolean) => {
+				if (isBinary) child.stdin?.write(data);
+				else child.stdin?.end();
+			});
+			conns["0"]?.on("close", () => child.stdin?.end());
+			child.stdin?.on("error", () => {});
+			// Like incusd: writing to the stdout socket kills the command.
+			conns["1"]?.on("message", () => child.kill("SIGKILL"));
+			const mirror = (stream: NodeJS.ReadableStream | null, ws: WebSocket | undefined) =>
+				new Promise<void>((resolve) => {
+					stream?.on("data", (d: Buffer) => ws?.send(d, { binary: true }));
+					stream?.on("end", () => {
+						ws?.close(1000);
+						resolve();
+					});
+				});
+			const mirrored = Promise.all([mirror(child.stdout, conns["1"]), mirror(child.stderr, conns["2"])]);
+			conns.control?.on("message", (data: Buffer) => {
+				const msg = JSON.parse(data.toString("utf8")) as { command: string; signal: number };
+				if (msg.command === "signal") {
+					try {
+						process.kill(child.pid as number, msg.signal);
+					} catch {
+						/* gone */
+					}
+				}
+			});
+			child.on("exit", async (code, sig) => {
+				const ret = code ?? 128 + (sig ? os.constants.signals[sig] : 0);
+				// incusd waits (bounded) for output to drain before completing the op
+				await Promise.race([mirrored, new Promise((r) => setTimeout(r, 1000))]);
+				op.metadata = { ...op.metadata, return: ret };
+				op.status = "Success";
+				op.statusCode = 200;
+				conns.control?.close(1000);
+				op.finish();
+			});
+		};
+		execSessions.set(op.id, { secrets, conns, start });
+		send(res, 202, { type: "async", status: "Operation created", status_code: 100, error_code: 0, error: "", operation: `/1.0/operations/${op.id}`, metadata: opJson(op) });
+	}
+
+	const server = http.createServer(async (req, res) => {
+		const url = new URL(req.url ?? "/", "http://incus");
+		requests.push(`${req.method} ${url.pathname}${url.search}`);
+		const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent); // ["1.0","instances",name,...]
+		try {
+			if (parts[0] !== "1.0") return notFound(res);
+			if (parts[1] === "operations" && parts[2]) {
+				const op = ops.get(parts[2]);
+				if (!op) return notFound(res, "Operation not found");
+				if (parts[3] === "wait") {
+					await op.done;
+					return send(res, 200, sync(opJson(op)));
+				}
+				return send(res, 200, sync(opJson(op)));
+			}
+			if (parts[1] === "instances" && parts[2]) {
+				if (parts[2] !== instance.name) return notFound(res, "Instance not found");
+				const sub = parts[3];
+				if (!sub && req.method === "GET") return send(res, 200, sync({ name: instance.name, status: instance.status, type: instance.type }));
+				if (!sub && req.method === "PUT") {
+					const body = JSON.parse((await readBody(req)).toString("utf8")) as { restore?: string };
+					if (body.restore) {
+						if (!instance.snapshots.includes(body.restore)) return notFound(res, "Snapshot not found");
+						instance.restored.push(body.restore);
+					}
+					const op = newOp();
+					op.status = "Success";
+					op.statusCode = 200;
+					op.finish();
+					ops.set(op.id, op);
+					return send(res, 202, { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) });
+				}
+				if (sub === "state" && req.method === "PUT") {
+					const body = JSON.parse((await readBody(req)).toString("utf8")) as { action: string };
+					instance.status = body.action === "stop" ? "Stopped" : "Running";
+					const op = newOp();
+					op.status = "Success";
+					op.statusCode = 200;
+					op.finish();
+					ops.set(op.id, op);
+					return send(res, 202, { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) });
+				}
+				if (sub === "snapshots") {
+					if (req.method === "GET") return send(res, 200, sync(instance.snapshots.map((s) => `/1.0/instances/${instance.name}/snapshots/${s}`)));
+					const body = JSON.parse((await readBody(req)).toString("utf8")) as { name: string };
+					instance.snapshots.push(body.name);
+					const op = newOp();
+					op.status = "Success";
+					op.statusCode = 200;
+					op.finish();
+					ops.set(op.id, op);
+					return send(res, 202, { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) });
+				}
+				if (instance.status !== "Running") return send(res, 400, errorBody(400, "Instance is not running"));
+				if (sub === "files") return handleFiles(req, res, url);
+				if (sub === "exec" && req.method === "POST") return handleExec(req, res);
+			}
+			return notFound(res);
+		} catch (e) {
+			send(res, 500, errorBody(500, String(e)));
+		}
+	});
+
+	const wss = new WebSocketServer({ noServer: true });
+	server.on("upgrade", (req, socket, head) => {
+		const url = new URL(req.url ?? "/", "http://incus");
+		requests.push(`WS ${url.pathname}`);
+		const m = url.pathname.match(/^\/1\.0\/operations\/([^/]+)\/websocket$/);
+		const session = m ? execSessions.get(m[1] as string) : undefined;
+		const secret = url.searchParams.get("secret");
+		const fd = session && Object.entries(session.secrets).find(([, s]) => s === secret)?.[0];
+		if (!session || !fd || session.conns[fd]) {
+			socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+			socket.destroy();
+			return;
+		}
+		wss.handleUpgrade(req, socket, head, (ws) => {
+			session.conns[fd] = ws;
+			session.start();
+		});
+	});
+
+	await new Promise<void>((r) => server.listen(socketPath, r));
+	return {
+		socketPath,
+		requests,
+		instance,
+		close: () =>
+			new Promise<void>((r) => {
+				for (const ws of wss.clients) ws.terminate();
+				wss.close();
+				server.closeAllConnections();
+				server.close(() => r());
+			}),
+	};
+}

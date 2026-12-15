@@ -1,0 +1,19 @@
+{
+	"name": "pi-incus-tools",
+	"private": true,
+	"version": "0.1.0",
+	"type": "module",
+	"description": "Run pi's read/write/edit/bash tools inside an Incus VM via the Incus REST API",
+	"pi": {
+		"extensions": ["./index.ts"]
+	},
+	"dependencies": {
+		"ws": "^8.18.0"
+	},
+	"devDependencies": {
+		"@types/ws": "^8.5.12"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": ">=1.10.0"
+	}
+}
