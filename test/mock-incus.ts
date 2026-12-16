@@ -48,6 +48,8 @@ export interface MockHost {
 	projects: Record<string, { name: string; config: Record<string, string> }>;
 	acls: Record<string, Record<string, unknown>>;
 	profiles: Record<string, Record<string, unknown>>;
+	/** Refuse project edits, as Incus does for a restricted client certificate. */
+	projectsReadOnly?: boolean;
 	/** JSON bodies of mutating requests, keyed "METHOD path?query". */
 	bodies: { request: string; body: unknown }[];
 }
@@ -375,6 +377,7 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 				const p = parts[2] ? host.projects[parts[2]] : undefined;
 				if (!p) return notFound(res, "Project not found");
 				if (req.method === "PATCH") {
+					if (host.projectsReadOnly) return send(res, 403, errorBody(403, "Forbidden"));
 					Object.assign(p.config, (await jsonBody()).config ?? {});
 					return send(res, 200, sync({}));
 				}

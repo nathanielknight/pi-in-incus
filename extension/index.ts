@@ -121,6 +121,7 @@ export default function (pi: ExtensionAPI) {
 				template,
 				agent: cfg,
 				autostart: truthy(process.env.PI_INCUS_AUTOSTART, true),
+				allowDir: truthy(process.env.PI_INCUS_AUTO_ALLOW, true),
 				shareMount: shareMount(),
 				log: status,
 			});
@@ -150,6 +151,7 @@ export default function (pi: ExtensionAPI) {
 				: `Incus: tools run in VM "${vm.name}" as ${cfg.user}`,
 			"info",
 		);
+		if (vm.allowed) ctx?.ui.notify(`Incus: added ${cfg.guestCwd} to the directories project ${project} may mount`, "info");
 		if (process.env.PI_INCUS_DEVBOX !== "off") devboxRefresh = refreshDevbox(t, ctx);
 		return t;
 	}
