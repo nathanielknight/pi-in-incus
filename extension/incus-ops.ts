@@ -193,6 +193,13 @@ async function sweep(t: IncusTarget, marker: string): Promise<void> {
 	}
 }
 
+/**
+ * $1 shell, $2 command. The command's stderr joins its stdout (pi shows them as one stream), which
+ * leaves the real stderr to report the exit code the moment the command is done, even if a
+ * background child (`server &`) still holds stdout open.
+ */
+const RUN = `"$1" -c "$2" 2>&1; echo "exit:$?" >&2`;
+
 export function createIncusBashOps(t: IncusTarget): BashOperations {
 	return {
 		exec: async (command, cwd, { onData, signal, timeout, env }) => {
@@ -222,14 +229,24 @@ export function createIncusBashOps(t: IncusTarget): BashOperations {
 						}, timeout * 1000)
 					: undefined;
 
+			let status = "";
+			let finish!: (code: number) => void;
+			const finished = new Promise<number>((r) => {
+				finish = r;
+			});
 			try {
-				const exitCode = await t.client.exec(t.instance, [t.shell, "-c", command], {
+				const exitCode = await t.client.exec(t.instance, ["/bin/sh", "-c", RUN, "sh", t.shell, command], {
 					cwd: toGuestPath(t, cwd),
 					environment,
 					user: t.uid,
 					group: t.gid,
 					onStdout: onData,
-					onStderr: onData,
+					onStderr: (d) => {
+						status += d.toString("latin1");
+						const m = /^exit:(\d+)\n/m.exec(status);
+						if (m) finish(Number(m[1]));
+					},
+					finished,
 					signal: controller.signal,
 				});
 				if (signal?.aborted) throw new Error("aborted");

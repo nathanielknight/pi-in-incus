@@ -44,7 +44,7 @@ export interface MockInstance {
 export interface MockHost {
 	server: { auth: string; api_extensions: string[]; environment: Record<string, string> };
 	pools: { name: string; driver: string; space: { used: number; total: number } }[];
-	networks: Record<string, { managed: boolean; type: string }>;
+	networks: Record<string, { managed: boolean; type: string; config?: Record<string, string> }>;
 	projects: Record<string, { name: string; config: Record<string, string> }>;
 	acls: Record<string, Record<string, unknown>>;
 	profiles: Record<string, Record<string, unknown>>;
@@ -126,7 +126,7 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 			environment: { driver: "lxc | qemu", firewall: "nftables", server_version: "6.0.4" },
 		},
 		pools: [{ name: "default", driver: "zfs", space: { used: 10 * 1024 ** 3, total: 200 * 1024 ** 3 } }],
-		networks: { incusbr0: { managed: true, type: "bridge" } },
+		networks: { incusbr0: { managed: true, type: "bridge", config: { "ipv6.address": "fd42::1/64" } } },
 		projects: { default: { name: "default", config: {} } },
 		acls: {},
 		profiles: {},
@@ -241,8 +241,8 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 				child = spawn(post.command[0] as string, post.command.slice(1), {
 					cwd: post.cwd || "/",
 					env: post.environment,
-					uid: post.user,
-					gid: post.group,
+					// Without root we can't switch users: run guest-root commands as ourselves.
+					...(process.getuid?.() !== 0 && post.user === 0 ? {} : { uid: post.user, gid: post.group }),
 					stdio: ["pipe", "pipe", "pipe"],
 				});
 			} catch (e) {
@@ -321,6 +321,11 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 				if (parts[3] === "resources") return send(res, 200, sync({ space: pool.space }));
 				return send(res, 200, sync({ name: pool.name, driver: pool.driver }));
 			}
+			if (parts[1] === "networks" && !parts[2] && req.method === "POST") {
+				const body = await jsonBody();
+				host.networks[body.name] = { managed: true, type: body.type, config: body.config };
+				return send(res, 200, sync({}));
+			}
 			if (parts[1] === "networks" && parts[2]) {
 				const net = host.networks[parts[2]];
 				return net ? send(res, 200, sync({ name: parts[2], ...net })) : notFound(res, "Network not found");
@@ -378,6 +383,8 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 				if (!op) return notFound(res, "Operation not found");
 				if (parts[3] === "wait") {
 					await op.done;
+					// Like incusd: a failed operation is an error envelope, with HTTP status 200.
+					if (op.err) return send(res, 200, errorBody(op.statusCode, op.err));
 					return send(res, 200, sync(opJson(op)));
 				}
 				return send(res, 200, sync(opJson(op)));

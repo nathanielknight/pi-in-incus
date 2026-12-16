@@ -17,8 +17,7 @@ to the host.
 ## Requirements
 
 - A Linux host with **KVM** (`/dev/kvm`) and **Incus ≥ 6.0** with VM support, nftables, a storage
-  pool (about 50 GiB free) and a managed bridge (`incusbr0`). `incus admin init` with the
-  defaults gives you all of these.
+  pool (about 50 GiB free). `incus admin init` with the defaults gives you these.
 - Your user in the `incus-admin` group, or an HTTPS endpoint that trusts your client certificate.
 - **Node.js ≥ 22.19** and **pi ≥ 1.10** (`npm install -g @earendil-works/pi-coding-agent`).
 - Network access to GitHub, the npm registry and the Incus image server. The template VM also
@@ -51,11 +50,16 @@ Start pi anywhere and run:
 
 - the Incus project `pi-agents` (restricted, at most 20 VMs, disks only from the allowed directories);
 - the network ACL `pi-egress` (blocks private, link-local and metadata ranges; allows DNS, HTTP(S), SSH);
+- the network `pibr0` (a NAT bridge for these VMs only, IPv4 only, with that ACL);
 - the profile `pi-agent` (4 CPU, 8 GiB RAM, 40 GiB disk, filtered NIC, hourly snapshots);
 - the template VM `pi-template` (Ubuntu 24.04, provisioned by [cloud-init](extension/cloud-init.yaml)
   with an `agent` user, bindfs, Nix and devbox), snapshotted as `clean-base` and then stopped.
 
-Building the template takes a few minutes the first time. Running it again is safe: it only
+VMs have no IPv6. To use an existing bridge instead, pass `--network NAME`; the ACL then goes on each
+VM's NIC, which needs Incus 6.0.6 or later, and if that bridge has IPv6 the host also needs the
+`br_netfilter` module.
+
+Building the template takes a couple of minutes. Running it again is safe: it only
 creates what is missing.
 
 The same setup is available from a shell, which is handy for provisioning a host before pi is
@@ -75,7 +79,7 @@ cd ~/code/myproject
 pi
 ```
 
-The first session in a directory takes a few seconds longer while it clones the template and boots
+The first session in a directory takes under a minute longer while it clones the template and boots
 the project's VM (`pi-<dirname>-<hash>`); later sessions reuse it. pi never stops these VMs; stop
 or delete them with `incus --project pi-agents stop|delete <name>`.
 
@@ -119,9 +123,12 @@ VMs you want re-cloned.
 
 ## Status and limitations
 
-This is experimental. It is tested against a mock incusd written from the Incus source and against
-pi's real tools and session harness, but **not yet against a real Incus VM**. Known gaps:
+This is experimental. It is tested against a mock incusd and, with
+[test/real-incus.test.ts](test/real-incus.test.ts), against real VMs on Incus 6.0.4 (Debian 13).
+Known gaps:
 
+- On Incus 6.0.4, `/incus-restore` works **once per VM**; after that Incus refuses (a bug with
+  restricted projects). Delete the VM to get a fresh clone.
 - `grep`, `find` and `ls` (off by default in pi) still run on the host if you enable them.
 - Every file operation is an HTTP round trip to the VM: fine on a local socket, slower over WAN.
 - The egress ACL is the same for every project VM.
@@ -138,8 +145,11 @@ requirements, and [docs/notes.md](docs/notes.md) has the lab notes.
 git clone https://github.com/nathanielknight/pi-in-incus && cd pi-in-incus
 npm install                 # includes pi itself as a dev dependency
 sudo apt install bindfs     # for the mount tests (they're skipped without it)
-sudo npm test               # as root: the mock runs commands as uid 1000 and bind-mounts
+sudo npm test               # without root, the tests that need it are skipped
 npm run typecheck
+
+# Against a real VM, after setup. DIR must be under an --allow directory; its VM is left running.
+PI_INCUS_REAL_DIR=DIR node --test test/real-incus.test.ts
 ```
 
 To load a working copy instead of the installed package: `pi -e ./path/to/pi-in-incus`.

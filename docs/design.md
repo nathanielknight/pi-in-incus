@@ -134,7 +134,7 @@ pi is installed. There are two front ends:
 | virtual machines | `environment.driver` has no `qemu` | needs `/dev/kvm` and a VM-capable build |
 | firewall | not nftables (bridge ACLs need it) | |
 | storage pool | no pool (fail); under 50 GiB free (warning) | `incus admin init` |
-| network | `incusbr0` (or `--network`) missing or not a managed bridge | |
+| network | `--network` missing or not a managed bridge (`pibr0` is created) | |
 | allowed directories | an `--allow` directory doesn't exist | |
 
 It also reports which of the project, ACL, profile and template already exist.
@@ -313,16 +313,14 @@ recorded in `notes.md` and in this repository's git history.
 
 ## Limitations and open questions
 
-- **Not run against a real Incus VM.** This sandbox has no `/dev/kvm` and no systemd. The client is
-  tested against a mock written from the incusd source, not against incusd itself. The next step is
-  running `ops.test.ts` with `PI_INCUS_ENDPOINT` pointed at a real instance; the tests would need a
-  small adapter, since the mock maps guest paths to host paths. The same goes for the setup
-  command: its request bodies follow the Incus API documentation (project, ACL rule, profile and
-  `InstancesPost` fields), but the behaviour of a real server (`PATCH` merge rules, the image
-  download, cloud-init on the real image) is checked only by the mock.
-- **Real devbox + Nix not exercised.** The devbox flags were checked against the real devbox 0.23.1
-  binary, but installing Nix in this sandbox failed (a corrupt store file), so the e2e test uses a
-  stub `devbox`.
+- **Real VMs:** run on Incus 6.0.4 (Debian 13, ZFS) with `test/real-incus.test.ts`, including Nix and
+  devbox. That found, and fixed: a failed operation is HTTP 200 with an error envelope; a background
+  child kept a bash call open; reading a directory returned the API's JSON; `security.ipv6_filtering`
+  needs the host's `br_netfilter`; Incus 6.0.4 looks up a NIC's ACL in the instance's project, so the
+  ACL is on a dedicated bridge; cloud-init data is lost if a VM's first start fails; and devbox's
+  launcher was unreadable to the agent. HTTPS endpoints are still untested.
+- **Restore works once per VM on Incus 6.0.4:** each restore changes `volatile.uuid.generation`, and the
+  restricted project then forbids restoring the old value.
 - **Performance:** every file operation is an HTTP round trip through `incus-agent`, and an edit is
   HEAD + GET + HEAD + POST. That's fine on a local socket but noticeable over WAN HTTPS. If it
   matters, Incus's SFTP endpoint (`/1.0/instances/<vm>/sftp`) could serve the file operations over
@@ -338,10 +336,6 @@ recorded in `notes.md` and in this repository's git history.
 - **The project directory is live, as with stock pi.** The agent can change or delete your files in
   it, and VM snapshots don't cover them (use git). The bindfs view keeps the files yours, but
   doesn't stop a deliberate guest root.
-- **bindfs inside a real VM** (FUSE over a virtiofs mount, mounted after `incus-agent`'s own share
-  mount) is untested here; it was tested over a bind mount. The same goes for copying a VM from a
-  snapshot and cloud-init's second pass on the clone (`cloud-init.yaml` is written to be
-  idempotent for it, but that's unverified on the real image).
 - **Network ACLs** apply to every project VM alike; per-project egress rules would need a profile
   or ACL per project.
 

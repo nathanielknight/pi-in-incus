@@ -71,6 +71,11 @@ export interface ExecOptions {
 	/** Aborting sends the given signal (default SIGKILL) through the control socket. */
 	signal?: AbortSignal;
 	killSignal?: number;
+	/**
+	 * Exit code of the command, if the caller learns it before Incus does: Incus keeps the operation
+	 * running for as long as a background child holds stdout open.
+	 */
+	finished?: Promise<number>;
 }
 
 interface RawResponse {
@@ -212,17 +217,21 @@ export class IncusClient {
 		throw new IncusError(`${what}: ${message || `HTTP ${res.status}`}`, res.status);
 	}
 
-	async json<T>(method: string, apiPath: string, body?: unknown): Promise<IncusEnvelope<T>> {
+	async json<T>(method: string, apiPath: string, body?: unknown, signal?: AbortSignal): Promise<IncusEnvelope<T>> {
 		const res = await this.raw(method, apiPath, {
 			headers: body === undefined ? {} : { "Content-Type": "application/json" },
 			body: body === undefined ? undefined : JSON.stringify(body),
+			signal,
 		});
 		IncusClient.check(res, `${method} ${apiPath}`);
-		return JSON.parse(res.body.toString("utf8")) as IncusEnvelope<T>;
+		const env = JSON.parse(res.body.toString("utf8")) as IncusEnvelope<T>;
+		// Waiting on an operation that failed answers HTTP 200 with an error envelope and no metadata.
+		if (env.type === "error") throw new IncusError(`${method} ${apiPath}: ${env.error}`, env.error_code);
+		return env;
 	}
 
-	async waitOperation(operationUrl: string, timeoutSeconds = -1): Promise<OperationMetadata> {
-		const env = await this.json<OperationMetadata>("GET", `${operationUrl}/wait?timeout=${timeoutSeconds}`);
+	async waitOperation(operationUrl: string, timeoutSeconds = -1, signal?: AbortSignal): Promise<OperationMetadata> {
+		const env = await this.json<OperationMetadata>("GET", `${operationUrl}/wait?timeout=${timeoutSeconds}`, undefined, signal);
 		const op = env.metadata;
 		if (op.status_code >= 400) throw new IncusError(`operation failed: ${op.err || op.status}`, op.status_code);
 		return op;
@@ -264,8 +273,22 @@ export class IncusClient {
 	}
 
 	async restoreSnapshot(name: string, snapshot: string): Promise<void> {
-		const env = await this.json("PUT", this.inst(name), { restore: snapshot });
-		if (env.operation) await this.waitOperation(env.operation);
+		try {
+			const env = await this.json("PUT", this.inst(name), { restore: snapshot });
+			if (env.operation) await this.waitOperation(env.operation);
+		} catch (e) {
+			// A restore gives the VM a new generation ID, and Incus (seen on 6.0.4) then rejects the next
+			// restore in a restricted project for changing it.
+			if (e instanceof IncusError && /Changing "volatile\..*forbidden/.test(e.message)) {
+				throw new IncusError(
+					`Incus refuses to restore ${name} again (a bug with restricted projects; only the first restore works). ` +
+						`To start clean, delete the VM and start a new session, which clones a fresh one: ` +
+						`incus --project ${this.project} delete -f ${name} (this also deletes its snapshots; project files are kept).`,
+					e.status,
+				);
+			}
+			throw e;
+		}
 	}
 
 	async listSnapshots(name: string): Promise<string[]> {
@@ -299,16 +322,18 @@ export class IncusClient {
 		return IncusClient.parseFileHeaders(res.headers);
 	}
 
+	private static isDirectory(guestPath: string): IncusError {
+		const err = new IncusError(`EISDIR: illegal operation on a directory, read '${guestPath}'`, 400);
+		(err as { code?: string }).code = "EISDIR";
+		return err;
+	}
+
 	/** Read a whole file. Directories are rejected with EISDIR. */
 	async readFile(name: string, guestPath: string): Promise<Buffer> {
 		const res = await this.raw("GET", this.filePath(name, guestPath));
 		IncusClient.check(res, `read ${guestPath}`);
 		const info = IncusClient.parseFileHeaders(res.headers);
-		if (info.type === "directory") {
-			const err = new IncusError(`EISDIR: illegal operation on a directory, read '${guestPath}'`, 400);
-			(err as { code?: string }).code = "EISDIR";
-			throw err;
-		}
+		if (info.type === "directory") throw IncusClient.isDirectory(guestPath);
 		return res.body;
 	}
 
@@ -319,6 +344,10 @@ export class IncusClient {
 			const chunks: Buffer[] = [];
 			for await (const c of res) chunks.push(c as Buffer);
 			IncusClient.check({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }, `read ${guestPath}`);
+		}
+		if (IncusClient.parseFileHeaders(res.headers).type === "directory") {
+			res.destroy();
+			throw IncusClient.isDirectory(guestPath);
 		}
 		try {
 			for await (const chunk of res) yield chunk as Uint8Array;
@@ -424,6 +453,7 @@ export class IncusClient {
 		// Incus starts the command only once every stdio websocket has connected.
 		const [control, stdin, stdout, stderr] = await Promise.all([sock("control"), sock("0"), sock("1"), sock("2")]);
 
+		let lastData = 0;
 		const drained = (ws: WebSocket, sink?: (d: Buffer) => void) =>
 			new Promise<void>((resolve) => {
 				ws.on("message", (data: Buffer, isBinary: boolean) => {
@@ -432,6 +462,7 @@ export class IncusClient {
 						ws.close();
 						return;
 					}
+					lastData = Date.now();
 					if (data.length > 0) sink?.(data);
 				});
 				ws.once("close", () => resolve());
@@ -451,16 +482,35 @@ export class IncusClient {
 		};
 		opts.signal?.addEventListener("abort", kill, { once: true });
 
+		const stopWaiting = new AbortController();
 		try {
-			const op = await this.waitOperation(opUrl);
+			const opDone = this.waitOperation(opUrl, -1, stopWaiting.signal);
+			opDone.catch(() => {}); // may be left behind below
+			const early = await Promise.race([opDone.then(() => undefined), opts.finished ?? new Promise<never>(() => {})]);
+			if (early !== undefined) {
+				// Take the rest of the output: until it closes, or goes quiet because a background child has it.
+				const start = Date.now();
+				let closed = false;
+				void outDone.then(() => {
+					closed = true;
+				});
+				while (!closed && Date.now() - Math.max(start, lastData) < 150 && Date.now() - start < 10_000) {
+					await new Promise((r) => setTimeout(r, 10));
+				}
+				return early;
+			}
+			const op = await opDone;
 			// Normally the server closes stdout/stderr right after the command exits; a background
 			// process that inherited the pipes can keep them open, so only wait a little for the tail.
 			await Promise.race([Promise.all([outDone, errDone]), new Promise((r) => setTimeout(r, 2000))]);
 			const ret = op.metadata?.return;
 			return typeof ret === "number" ? ret : -1;
 		} finally {
+			stopWaiting.abort();
 			opts.signal?.removeEventListener("abort", kill);
-			for (const ws of [control, stdin, stdout, stderr]) {
+			// A normal close: incusd kills the command if the control socket just drops.
+			if (control.readyState === WebSocket.OPEN) control.close(1000);
+			for (const ws of [stdin, stdout, stderr]) {
 				if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.terminate();
 			}
 		}

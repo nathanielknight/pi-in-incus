@@ -16,7 +16,7 @@ recommended secure default) or **MAY** (optional).
 | H1 | Incus ≥ 6.0 LTS. The client uses API extensions `instances`, `projects`, `container_exec_user_group_cwd`, `container_exec_signal_handling`, `instance_file_head` and `network_acl`. All are in 6.0. | MUST |
 | H2 | Hardware virtualization: `/dev/kvm` present, and `incus info` lists `virtual-machines` under instance types. Nested setups such as CI runners and cloud VMs need nested virtualization enabled. | MUST for VMs |
 | H3 | A storage pool with room for every VM plus snapshots. ZFS and btrfs give cheap snapshots and copy-on-write clones (`incus copy`). The `dir` driver works but copies everything. Budget **40 GiB** per agent VM; the Nix store grows quickly. | SHOULD |
-| H4 | A managed bridge (`incusbr0`, the default) using the nftables firewall driver, so network ACLs work on bridge NICs. With OVN, ACLs can also isolate VMs from each other. | SHOULD |
+| H4 | A managed bridge (setup creates `pibr0`, without IPv6) using the nftables firewall driver, so network ACLs work on bridge NICs. With OVN, ACLs can also isolate VMs from each other. | SHOULD |
 | H5 | Node.js ≥ 22 for pi itself. The extension's only dependency is `ws`. | MUST |
 
 ## 2. Connecting pi to Incus
@@ -38,7 +38,7 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 | `restricted.containers.privilege` | `unprivileged` | In case someone creates containers there. |
 | `restricted.devices.disk` + `restricted.devices.disk.paths` | `allow` + the allowed roots (`--allow`, default your home directory) | Project directories are mounted into their VMs, but only from under these roots; a client using this project can't mount anything else from the host. |
 | `restricted.devices.nic` | `managed` | Only managed networks. |
-| `restricted.networks.access` | `incusbr0` | Pins the network. |
+| `restricted.networks.access` | `pibr0` | Pins the network. |
 | `restricted.snapshots` | `allow` | **Default is `block`** in a restricted project. Without this, `/incus-snapshot`, `/incus-restore` and `PI_INCUS_SNAPSHOT_ON_START` fail. |
 | `limits.instances` | `20` | One VM per project directory plus the template. |
 | `limits.cpu`, `limits.memory`, `limits.disk` | **unset** | Incus sums the *configured* limits of every instance in the project, stopped ones included, so with per-project VMs these would cap the number of projects (8 CPUs = two 4-CPU VMs). Per-VM limits are in the profile instead (§4.1 V6). |
@@ -112,7 +112,7 @@ FUSE 3 rejects that option, so it's added only when FUSE asks for it.
 | # | Requirement | Level |
 |---|---|---|
 | N1 | An egress ACL on the NIC (`security.acls=pi-egress`, default egress/ingress action `reject`) that allows DNS, 80/443 (package registries, `cache.nixos.org`, the devbox launcher, GitHub) and 22 (git over ssh). It rejects RFC1918, link-local (cloud metadata at 169.254.169.254) and CGNAT ranges. Incus applies rules by action priority (drop > reject > allow), so the private-range rejects win regardless of list order. The bridge's own DHCP/DNS is a baseline rule applied before ACLs, so name resolution keeps working. | SHOULD |
-| N2 | `security.mac_filtering`, `security.ipv4_filtering`, `security.ipv6_filtering` and `security.port_isolation` on the NIC stop the guest from spoofing addresses or reaching other instances on the bridge. The Incus docs specifically recommend IP filtering for untrusted guests that share a bridge with ACL-protected instances. | SHOULD |
+| N2 | `security.mac_filtering`, `security.ipv4_filtering`, `security.ipv6_filtering` (only on a bridge with IPv6; needs `br_netfilter`) and `security.port_isolation` on the NIC stop the guest from spoofing addresses or reaching other instances on the bridge. The Incus docs specifically recommend IP filtering for untrusted guests that share a bridge with ACL-protected instances. | SHOULD |
 | N3 | No inbound access. If you want to view a dev server the agent starts, add a `proxy` device explicitly. | SHOULD |
 
 ### 4.5 Secrets

@@ -104,6 +104,10 @@ describe("write / read / edit tools", () => {
 		assert.match(out, /line two/);
 	});
 
+	test("read of a directory fails", async () => {
+		await assert.rejects(createReadTool(t.guestCwd, { operations: createIncusReadOps(t) }).execute("6b", { path: "." }), /EISDIR/);
+	});
+
 	test("read of a missing file fails", async () => {
 		const tool = createReadTool(t.guestCwd, { operations: createIncusReadOps(t) });
 		await assert.rejects(tool.execute("5", { path: "nope.txt" }), /nope\.txt|ENOENT|not found/i);
@@ -143,7 +147,7 @@ describe("write / read / edit tools", () => {
 		assert.equal(fs.statSync(file).mode & 0o777, 0o640);
 	});
 
-	test("edit refuses a file the agent user cannot write", async () => {
+	test("edit refuses a file the agent user cannot write", { skip: process.getuid?.() !== 0 && "needs root" }, async () => {
 		const file = path.join(t.guestCwd, "root-owned.txt");
 		fs.writeFileSync(file, "locked\n");
 		fs.chmodSync(file, 0o644); // owned by root (uid 0), agent is 1000
@@ -179,6 +183,13 @@ describe("bash tool", () => {
 	test("stdin is closed (commands reading stdin do not hang)", async () => {
 		const r = await bash().execute("11", { command: "cat; echo done-reading" });
 		assert.match(text(r), /done-reading/);
+	});
+
+	test("a background child does not hold the command open", async () => {
+		const start = Date.now();
+		const r = await bash().execute("11b", { command: "sleep 5 & echo started; exit 3" });
+		assert.match(text(r), /^started[\s\S]*exited with code 3/);
+		assert.ok(Date.now() - start < 900, `took ${Date.now() - start}ms`);
 	});
 
 	test("streams output updates while running", async () => {
@@ -220,6 +231,10 @@ describe("bash tool", () => {
 });
 
 describe("protocol details", () => {
+	test("a failed operation reports the server's error", async () => {
+		await assert.rejects(t.client.exec(t.instance, ["/no/such/command"]), /ENOENT/);
+	});
+
 	test("exec uses wait-for-websocket and the operations wait endpoint", async () => {
 		const res = await t.client.execCapture(t.instance, ["/bin/sh", "-c", "printf hi; printf oops >&2; exit 3"]);
 		assert.deepEqual(res, { exitCode: 3, stdout: "hi", stderr: "oops" });

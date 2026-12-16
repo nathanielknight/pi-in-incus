@@ -12,7 +12,7 @@
 
 users:
   - name: agent
-    uid: "1000"
+    uid: 1000
     gecos: pi coding agent
     shell: /bin/bash
     homedir: /home/agent
@@ -67,6 +67,8 @@ runcmd:
   - [sh, -c, "[ -e /nix/var/nix/profiles/default/bin/nix ] || curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install --no-confirm"]
   # devbox launcher; -f = no prompt.
   - [sh, -c, "command -v devbox >/dev/null || curl -fsSL https://get.jetify.com/devbox | bash -s -- -f"]
+  # The installer leaves the launcher (a shell script) unreadable to other users.
+  - [chmod, "0755", /usr/local/bin/devbox]
   # Pre-warm devbox's binary download as the agent user so first use is fast.
   - [su, -l, agent, -c, "devbox version"]
   # Signal for automation (setup.ts waits for this before taking the clean-base snapshot).
