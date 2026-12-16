@@ -13,8 +13,7 @@
  *   pi install git:github.com/nathanielknight/pi-in-incus
  *   cd ~/code/myproject && pi        # then, once per host: /incus-setup
  *
- * Configuration (flag > environment variable > default):
- *   --incus / PI_INCUS_INSTANCE        VM name override       (default: pi-<dirname>-<hash of path>)
+ * Configuration (environment variable > default):
  *   PI_INCUS_PROJECT                   Incus project          (default "pi-agents")
  *   PI_INCUS_TEMPLATE                  VM to clone new project VMs from (default "pi-template")
  *   PI_INCUS_ENDPOINT                  unix socket path or https://host:8443
@@ -71,7 +70,6 @@ function setStatus(ctx: ExtensionContext | undefined, text: string | undefined, 
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.registerFlag("incus", { description: "Incus VM to run read/write/edit/bash in (default: one per project directory)", type: "string" });
 
 	// Host directory pi runs in; replaced by the session's cwd once a session starts.
 	let hostCwd = process.cwd();
@@ -96,7 +94,6 @@ export default function (pi: ExtensionAPI) {
 		// The project directory, mounted at the same path in the guest.
 		const dir = fs.realpathSync(hostCwd);
 		return {
-			name: (pi.getFlag("incus") as string | undefined) || env.PI_INCUS_INSTANCE || undefined,
 			endpoint: env.PI_INCUS_ENDPOINT,
 			project: env.PI_INCUS_PROJECT || "pi-agents",
 			template: env.PI_INCUS_TEMPLATE || undefined,
@@ -112,7 +109,7 @@ export default function (pi: ExtensionAPI) {
 
 	async function connect(ctx?: ExtensionContext): Promise<IncusTarget> {
 		if (ctx?.cwd) hostCwd = ctx.cwd;
-		const { name, endpoint, project, template, ...cfg } = config();
+		const { endpoint, project, template, ...cfg } = config();
 		const client = new IncusClient({ ...connectionFromEnv(), endpoint, project });
 		const status = (s: string) => setStatus(ctx, `Incus: ${s}`);
 
@@ -121,7 +118,6 @@ export default function (pi: ExtensionAPI) {
 		try {
 			vm = await ensureProjectVm(client, {
 				dir: cfg.guestCwd,
-				name,
 				template,
 				agent: cfg,
 				autostart: truthy(process.env.PI_INCUS_AUTOSTART, true),

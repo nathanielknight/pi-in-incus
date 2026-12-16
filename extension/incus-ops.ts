@@ -180,14 +180,22 @@ export function baseEnvironment(t: Pick<IncusTarget, "user" | "home" | "environm
 	};
 }
 
+const scopeUnit = (id: string) => `pi-exec-${id}.scope`;
+
 /**
- * Kill everything a command started: Incus delivers the control-socket signal only to the top
- * process, so each command carries a marker variable and stragglers are found via /proc/<pid>/environ.
+ * Every command runs in its own transient systemd scope: incusd starts systemd-run as root, which
+ * registers the scope and then switches to the agent. Incus delivers the control-socket signal only
+ * to the top process, so on abort or timeout the whole scope (its cgroup) is killed instead; that
+ * also catches children that daemonized, called setsid or cleared their environment.
  */
-async function sweep(t: IncusTarget, marker: string): Promise<void> {
-	const script = `for e in /proc/[0-9]*/environ; do p=\${e#/proc/}; p=\${p%/environ}; [ "$p" = "$$" ] && continue; tr '\\0' '\\n' < "$e" 2>/dev/null | grep -qx 'PI_INCUS_EXEC=${marker}' && kill -9 "$p" 2>/dev/null; done; true`;
+function scopeArgs(t: Pick<IncusTarget, "uid" | "gid">, id: string): string[] {
+	return ["/usr/bin/systemd-run", "--scope", "--quiet", "--collect", `--unit=${scopeUnit(id)}`, `--uid=${t.uid}`, `--gid=${t.gid}`, "--"];
+}
+
+async function killScope(t: IncusTarget, id: string): Promise<void> {
 	try {
-		await t.client.exec(t.instance, ["/bin/sh", "-c", script], { environment: { PATH: "/usr/bin:/bin" } });
+		// Fails harmlessly if the scope has already emptied and gone.
+		await t.client.exec(t.instance, ["/usr/bin/systemctl", "kill", "--signal=SIGKILL", scopeUnit(id)]);
 	} catch {
 		/* best effort */
 	}
@@ -204,19 +212,18 @@ export function createIncusBashOps(t: IncusTarget): BashOperations {
 	return {
 		exec: async (command, cwd, { onData, signal, timeout, env }) => {
 			if (signal?.aborted) throw new Error("aborted");
-			const marker = randomUUID();
+			const id = randomUUID();
 			const environment = baseEnvironment(t);
 			for (const [k, v] of Object.entries(env ?? {})) {
 				if (FORWARDED_ENV.test(k) && typeof v === "string") environment[k] = v;
 			}
-			environment.PI_INCUS_EXEC = marker;
 
 			const controller = new AbortController();
-			// Start the process-tree sweep as soon as we give up on the command: background children
-			// holding stdout open could otherwise keep the Incus operation (and us) waiting.
-			let swept: Promise<void> | undefined;
+			// Kill the scope as soon as we give up on the command: background children holding stdout
+			// open could otherwise keep the Incus operation (and us) waiting.
+			let killed: Promise<void> | undefined;
 			controller.signal.addEventListener("abort", () => {
-				swept = sweep(t, marker);
+				killed = killScope(t, id);
 			});
 			let timedOut = false;
 			const onAbort = () => controller.abort();
@@ -235,11 +242,9 @@ export function createIncusBashOps(t: IncusTarget): BashOperations {
 				finish = r;
 			});
 			try {
-				const exitCode = await t.client.exec(t.instance, ["/bin/sh", "-c", RUN, "sh", t.shell, command], {
+				const exitCode = await t.client.exec(t.instance, [...scopeArgs(t, id), "/bin/sh", "-c", RUN, "sh", t.shell, command], {
 					cwd: toGuestPath(t, cwd),
-					environment,
-					user: t.uid,
-					group: t.gid,
+					environment, // user and group stay root: systemd-run switches to the agent
 					onStdout: onData,
 					onStderr: (d) => {
 						status += d.toString("latin1");
@@ -259,7 +264,7 @@ export function createIncusBashOps(t: IncusTarget): BashOperations {
 			} finally {
 				if (timer) clearTimeout(timer);
 				signal?.removeEventListener("abort", onAbort);
-				if (swept) await swept;
+				if (killed) await killed;
 			}
 		},
 	};

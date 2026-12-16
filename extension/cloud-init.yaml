@@ -34,7 +34,7 @@ packages:
   - fd-find
   - jq
   - file
-  - procps            # ps/pkill, /proc tooling used by pi-incus's process sweep
+  - procps            # ps/pkill/pgrep
   - unzip
   - bindfs            # the project directory view (new files stay owned by the host user)
 

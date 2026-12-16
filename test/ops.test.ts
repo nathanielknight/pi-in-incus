@@ -214,6 +214,16 @@ describe("bash tool", () => {
 		assert.equal(left, "", "background child should have been swept");
 	});
 
+	test("commands start in their own scope, through systemd-run as root", async () => {
+		await bash().execute("14s", { command: "true" });
+		const post = mock.execs.slice(-1)[0];
+		assert.ok(post, "expected an exec");
+		assert.deepEqual(post.command.slice(0, 4), ["/usr/bin/systemd-run", "--scope", "--quiet", "--collect"]);
+		assert.match(post.command[4] as string, /^--unit=pi-exec-[0-9a-f-]{36}\.scope$/);
+		assert.deepEqual(post.command.slice(5, 8), [`--uid=${UID}`, `--gid=${GID}`, "--"]);
+		assert.equal(post.user, 0);
+	});
+
 	test("abort signal stops the command", async () => {
 		const ac = new AbortController();
 		setTimeout(() => ac.abort(), 300);

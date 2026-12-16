@@ -74,7 +74,6 @@ describe("codemode vs pi-incus", () => {
 		const guestRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cm-guest-"));
 		fs.chmodSync(guestRoot, 0o755);
 		shareMount = path.join(guestRoot, "mnt-pi-share");
-		delete process.env.PI_INCUS_INSTANCE;
 		delete process.env.PI_INCUS_PROJECT;
 		Object.assign(process.env, {
 			PI_INCUS_ENDPOINT: mock.socketPath,

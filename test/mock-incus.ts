@@ -55,6 +55,8 @@ export interface MockHost {
 export interface MockIncus {
 	socketPath: string;
 	requests: string[];
+	/** Every exec request's command and user/group, in order. */
+	execs: { command: string[]; user: number; group: number }[];
 	/** The instance named in startMockIncus (pre-created unless exists: false). */
 	instance: MockInstance;
 	/** Every instance, by name, including ones created later (clones). */
@@ -92,6 +94,7 @@ export interface MockOptions {
 export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus> {
 	const socketPath = `${fs.mkdtempSync(`${os.tmpdir()}/mock-incus-`)}/unix.socket`;
 	const requests: string[] = [];
+	const execs: MockIncus["execs"] = [];
 	const ops = new Map<string, Op>();
 	const instance: MockInstance = {
 		name: opts.name ?? "pi-sandbox",
@@ -141,6 +144,8 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 		return { type: "async", status_code: 100, operation: `/1.0/operations/${op.id}`, metadata: opJson(op) };
 	};
 	const execSessions = new Map<string, { secrets: Record<string, string>; conns: Record<string, WebSocket>; start: () => void }>();
+	/** systemd stand-in: one process group per transient scope plays the part of its cgroup. */
+	const scopes = new Map<string, number>(); // unit -> process group id
 
 	const send = (res: http.ServerResponse, code: number, body: unknown, headers: Record<string, string> = {}) => {
 		const data = Buffer.from(JSON.stringify(body));
@@ -225,6 +230,7 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 			group: number;
 			cwd: string;
 		};
+		execs.push({ command: post.command, user: post.user, group: post.group });
 		if (post["record-output"] && post["wait-for-websocket"]) {
 			return send(res, 400, errorBody(400, `Cannot use "record-output" in combination with "wait-for-websocket"`));
 		}
@@ -237,14 +243,44 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 			if (started || !["0", "1", "2"].every((k) => conns[k])) return;
 			started = true;
 			let child: ChildProcess;
+			let command = post.command;
+			let user = post.user;
+			let group = post.group;
+			let unit: string | undefined;
+			if (command[0] === "/usr/bin/systemctl" && command[1] === "kill") {
+				// `systemctl kill --signal=SIGKILL <unit>`: kill the scope's process group.
+				const pgid = scopes.get(command.at(-1) as string);
+				if (pgid !== undefined) {
+					try {
+						process.kill(-pgid, "SIGKILL");
+					} catch {
+						/* already empty */
+					}
+					scopes.delete(command.at(-1) as string);
+				}
+				command = ["/bin/sh", "-c", `exit ${pgid === undefined ? 5 : 0}`];
+			} else if (command[0] === "/usr/bin/systemd-run") {
+				// `systemd-run --scope … --unit=U --uid=N --gid=N -- cmd…`: run cmd as that user, in a new
+				// process group recorded under U.
+				const end = command.indexOf("--");
+				for (const opt of command.slice(1, end)) {
+					const [k, v] = opt.split("=");
+					if (k === "--unit") unit = v;
+					if (k === "--uid") user = Number(v);
+					if (k === "--gid") group = Number(v);
+				}
+				command = command.slice(end + 1);
+			}
 			try {
-				child = spawn(post.command[0] as string, post.command.slice(1), {
+				child = spawn(command[0] as string, command.slice(1), {
 					cwd: post.cwd || "/",
 					env: post.environment,
 					// Without root we can't switch users: run guest-root commands as ourselves.
-					...(process.getuid?.() !== 0 && post.user === 0 ? {} : { uid: post.user, gid: post.group }),
+					...(process.getuid?.() !== 0 && user === 0 ? {} : { uid: user, gid: group }),
+					detached: unit !== undefined,
 					stdio: ["pipe", "pipe", "pipe"],
 				});
+				if (unit !== undefined && child.pid !== undefined) scopes.set(unit, child.pid);
 			} catch (e) {
 				op.status = "Failure";
 				op.statusCode = 400;
@@ -463,6 +499,7 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 	return {
 		socketPath,
 		requests,
+		execs,
 		instance,
 		instances,
 		host,

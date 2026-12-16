@@ -61,7 +61,6 @@ describe("pi + pi-incus extension (mock incusd)", () => {
 			{ mode: 0o755 },
 		);
 		for (const p of [home, path.join(home, ".local"), path.join(home, ".local/bin")]) fs.chownSync(p, 1000, 1000);
-		delete process.env.PI_INCUS_INSTANCE;
 		delete process.env.PI_INCUS_PROJECT;
 		Object.assign(process.env, {
 			PI_INCUS_ENDPOINT: mock.socketPath,
