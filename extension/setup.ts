@@ -420,16 +420,15 @@ export async function createSandbox(
 		// Project
 		const projectPath = `/1.0/projects/${encodeURIComponent(opts.project)}`;
 		try {
-			const existing = (await admin.json<{ config: Record<string, string> }>("GET", projectPath)).metadata;
+			await admin.json("GET", projectPath);
 			done(`project ${opts.project}`, false);
-			const paths = (existing.config["restricted.devices.disk.paths"] ?? "").split(",").filter(Boolean);
-			const add = opts.allow.filter((d) => !paths.includes(d));
-			if (existing.config.restricted === "true" && (existing.config["restricted.devices.disk"] !== "allow" || add.length)) {
+			await admin.updateProjectConfig(opts.project, (config) => {
+				const paths = (config["restricted.devices.disk.paths"] ?? "").split(",").filter(Boolean);
+				const add = opts.allow.filter((d) => !paths.includes(d));
+				if (config.restricted !== "true" || (config["restricted.devices.disk"] === "allow" && !add.length)) return undefined;
 				log(`allowing ${add.join(", ") || "host directories"} as disk sources in project ${opts.project}`);
-				await admin.json("PATCH", projectPath, {
-					config: { "restricted.devices.disk": "allow", "restricted.devices.disk.paths": [...paths, ...add].join(",") },
-				});
-			}
+				return { "restricted.devices.disk": "allow", "restricted.devices.disk.paths": [...paths, ...add].join(",") };
+			});
 		} catch (e) {
 			if (!(e instanceof IncusError && e.status === 404)) throw e;
 			await admin.json("POST", "/1.0/projects", {
