@@ -217,9 +217,15 @@ export class IncusClient {
 		throw new IncusError(`${what}: ${message || `HTTP ${res.status}`}`, res.status);
 	}
 
-	async json<T>(method: string, apiPath: string, body?: unknown, signal?: AbortSignal): Promise<IncusEnvelope<T>> {
+	async json<T>(
+		method: string,
+		apiPath: string,
+		body?: unknown,
+		signal?: AbortSignal,
+		headers: Record<string, string> = {},
+	): Promise<IncusEnvelope<T>> {
 		const res = await this.raw(method, apiPath, {
-			headers: body === undefined ? {} : { "Content-Type": "application/json" },
+			headers: body === undefined ? headers : { ...headers, "Content-Type": "application/json" },
 			body: body === undefined ? undefined : JSON.stringify(body),
 			signal,
 		});
@@ -228,6 +234,37 @@ export class IncusClient {
 		// Waiting on an operation that failed answers HTTP 200 with an error envelope and no metadata.
 		if (env.type === "error") throw new IncusError(`${method} ${apiPath}: ${env.error}`, env.error_code);
 		return env;
+	}
+
+	/**
+	 * Change some keys of a project's config. `edit` gets the current config and returns the keys to
+	 * set, or undefined to leave the project alone (then this returns false).
+	 *
+	 * The whole config goes back with PUT, guarded by the ETag of the read. A PATCH with only the
+	 * changed keys doesn't work: Incus 6.0 validates it as if the omitted keys were reset, so on a
+	 * project that has instances it fails with 'Project feature "features.networks" cannot be enabled
+	 * on non-empty projects'.
+	 */
+	async updateProjectConfig(
+		name: string,
+		edit: (config: Record<string, string>) => Record<string, string> | undefined,
+	): Promise<boolean> {
+		const projectPath = `/1.0/projects/${encodeURIComponent(name)}`;
+		const res = await this.raw("GET", projectPath);
+		IncusClient.check(res, `GET ${projectPath}`);
+		const current = (JSON.parse(res.body.toString("utf8")) as IncusEnvelope<{ description?: string; config?: Record<string, string> }>).metadata;
+		const config = current.config ?? {};
+		const changes = edit(config);
+		if (!changes) return false;
+		const etag = res.headers.etag;
+		await this.json(
+			"PUT",
+			projectPath,
+			{ description: current.description ?? "", config: { ...config, ...changes } },
+			undefined,
+			typeof etag === "string" ? { "If-Match": etag } : {},
+		);
+		return true;
 	}
 
 	async waitOperation(operationUrl: string, timeoutSeconds = -1, signal?: AbortSignal): Promise<OperationMetadata> {

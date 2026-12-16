@@ -73,6 +73,45 @@ test("the directory pi starts in is added to the project's allowed disk paths, i
 	}
 });
 
+test("widening the allowed paths keeps the rest of the config, on a project that has instances", async () => {
+	// The template exists, so Incus refuses any request that would change a features.* key.
+	const mock = await startMockIncus({ name: "pi-template" });
+	const client = new IncusClient({ endpoint: mock.socketPath, project: "pi-agents" });
+	const config = {
+		"features.networks": "false",
+		"features.profiles": "true",
+		restricted: "true",
+		"restricted.devices.disk": "allow",
+		"restricted.devices.disk.paths": "/home/u",
+	};
+	mock.host.projects["pi-agents"] = { name: "pi-agents", description: "pi", config: { ...config } };
+	try {
+		const log: string[] = [];
+		assert.equal(await allowProjectDir(client, "/srv/app", (m) => log.push(m)), true, log.join("\n"));
+		assert.deepEqual(mock.host.projects["pi-agents"].config, { ...config, "restricted.devices.disk.paths": "/home/u,/srv/app" });
+		assert.equal(mock.host.projects["pi-agents"].description, "pi");
+
+		// Someone else edits the project between the read and the write: the write is refused, and said so.
+		await assert.rejects(
+			client.updateProjectConfig("pi-agents", () => {
+				mock.host.projects["pi-agents"].config["limits.instances"] = "5";
+				return { "restricted.devices.disk.paths": "/x" };
+			}),
+			/ETag/,
+		);
+		assert.equal(mock.host.projects["pi-agents"].config["restricted.devices.disk.paths"], "/home/u,/srv/app");
+
+		// A failed write is logged, not just dropped.
+		mock.host.projectsReadOnly = true;
+		log.length = 0;
+		assert.equal(await allowProjectDir(client, "/data/x", (m) => log.push(m)), false);
+		assert.match(log[0], /could not add \/data\/x .*Forbidden/);
+	} finally {
+		client.close();
+		await mock.close();
+	}
+});
+
 test("no template yet: a clear error pointing at /incus-setup", async () => {
 	const mock = await startMockIncus({ name: "pi-template", exists: false });
 	const client = new IncusClient({ endpoint: mock.socketPath, project: "pi-agents" });

@@ -8,7 +8,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -45,7 +45,7 @@ export interface MockHost {
 	server: { auth: string; api_extensions: string[]; environment: Record<string, string> };
 	pools: { name: string; driver: string; space: { used: number; total: number } }[];
 	networks: Record<string, { managed: boolean; type: string; config?: Record<string, string> }>;
-	projects: Record<string, { name: string; config: Record<string, string> }>;
+	projects: Record<string, { name: string; description?: string; config: Record<string, string> }>;
 	acls: Record<string, Record<string, unknown>>;
 	profiles: Record<string, Record<string, unknown>>;
 	/** Refuse project edits, as Incus does for a restricted client certificate. */
@@ -371,17 +371,35 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 			if (parts[1] === "projects") {
 				if (!parts[2] && req.method === "POST") {
 					const body = await jsonBody();
-					host.projects[body.name] = { name: body.name, config: body.config ?? {} };
+					host.projects[body.name] = { name: body.name, description: body.description, config: body.config ?? {} };
 					return send(res, 200, sync({}));
 				}
 				const p = parts[2] ? host.projects[parts[2]] : undefined;
 				if (!p) return notFound(res, "Project not found");
-				if (req.method === "PATCH") {
+				const etag = `"${createHash("sha256").update(JSON.stringify(p)).digest("hex")}"`;
+				if (req.method === "PATCH" || req.method === "PUT") {
 					if (host.projectsReadOnly) return send(res, 403, errorBody(403, "Forbidden"));
-					Object.assign(p.config, (await jsonBody()).config ?? {});
+					const ifMatch = req.headers["if-match"];
+					if (ifMatch && ifMatch !== etag) return send(res, 412, errorBody(412, `ETag doesn't match: ${etag} vs ${ifMatch}`));
+					const body = await jsonBody();
+					const config: Record<string, string> = body.config ?? {};
+					// Like Incus 6.0: the request's config is validated as the whole new config, so a
+					// PATCH that leaves out a features.* key "changes" it, which a project with instances refuses.
+					const nonEmpty = [...instances.values()].some((i) => i.exists);
+					const featureKeys = new Set([...Object.keys(p.config), ...Object.keys(config)].filter((k) => k.startsWith("features.")));
+					for (const k of featureKeys) {
+						if (nonEmpty && p.config[k] !== config[k]) {
+							return send(res, 400, errorBody(400, `Project feature "${k}" cannot be enabled on non-empty projects`));
+						}
+					}
+					if (req.method === "PUT") {
+						p.config = { ...config };
+						p.description = body.description ?? "";
+					}
+					else Object.assign(p.config, config);
 					return send(res, 200, sync({}));
 				}
-				return send(res, 200, sync(p));
+				return send(res, 200, sync(p), { ETag: etag });
 			}
 			if (parts[1] === "network-acls") {
 				if (!parts[2] && req.method === "POST") {

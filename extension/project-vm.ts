@@ -191,27 +191,23 @@ function coveredBy(roots: string[], dir: string): boolean {
 /**
  * If the Incus project restricts host disks to some roots and `dir` isn't under any of them, add
  * `dir` itself (not its parent). Best effort: a client that can't read or edit the project (a
- * restricted certificate) leaves it unchanged, and Incus's refusal is explained later.
+ * restricted certificate) leaves it unchanged, logs why, and Incus's refusal is explained later.
  */
 export async function allowProjectDir(client: IncusClient, dir: string, log: (msg: string) => void = () => {}): Promise<boolean> {
-	const projectPath = `/1.0/projects/${encodeURIComponent(client.project)}`;
-	let config: Record<string, string>;
 	try {
-		config = (await client.json<{ config?: Record<string, string> }>("GET", projectPath)).metadata.config ?? {};
-	} catch {
+		const changed = await client.updateProjectConfig(client.project, (config) => {
+			// Only widen an existing allow-list. "managed"/"block" (or an unrestricted project) are left alone.
+			if (config.restricted !== "true" || config["restricted.devices.disk"] !== "allow") return undefined;
+			const roots = (config["restricted.devices.disk.paths"] ?? "").split(",").filter(Boolean);
+			if (roots.length === 0 || coveredBy(roots, dir)) return undefined;
+			return { "restricted.devices.disk.paths": [...roots, dir].join(",") };
+		});
+		if (changed) log(`allowed ${dir} as a disk source in project ${client.project}`);
+		return changed;
+	} catch (e) {
+		log(`could not add ${dir} to the allowed disk paths of project ${client.project}: ${(e as Error).message ?? e}`);
 		return false;
 	}
-	// Only widen an existing allow-list. "managed"/"block" (or an unrestricted project) are left alone.
-	if (config.restricted !== "true" || config["restricted.devices.disk"] !== "allow") return false;
-	const roots = (config["restricted.devices.disk.paths"] ?? "").split(",").filter(Boolean);
-	if (roots.length === 0 || coveredBy(roots, dir)) return false;
-	try {
-		await client.json("PATCH", projectPath, { config: { "restricted.devices.disk.paths": [...roots, dir].join(",") } });
-	} catch {
-		return false;
-	}
-	log(`allowed ${dir} as a disk source in project ${client.project}`);
-	return true;
 }
 
 function explainDiskError(e: unknown, dir: string): unknown {
