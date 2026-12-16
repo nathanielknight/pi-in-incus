@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { IncusClient } from "../extension/incus-client.ts";
-import { checkProjectDir, ensureProjectVm, PROJECT_DIR_KEY, projectVmName } from "../extension/project-vm.ts";
+import { allowProjectDir, checkProjectDir, ensureProjectVm, PROJECT_DIR_KEY, projectVmName } from "../extension/project-vm.ts";
 import { startMockIncus } from "./mock-incus.ts";
 
 const haveBindfs = spawnSync("sh", ["-c", "command -v bindfs && test -c /dev/fuse"]).status === 0;
@@ -32,6 +32,45 @@ test("project directories that would cover guest system paths are refused", () =
 		assert.throws(() => checkProjectDir(bad, agent.home), /can't be mounted at the same path/, bad);
 	}
 	for (const good of ["/home/u/code/proj", "/tmp/scratch", "/srv/app", "/Users/me/p"]) checkProjectDir(good, agent.home);
+});
+
+test("the directory pi starts in is added to the project's allowed disk paths, if the client may", async () => {
+	const mock = await startMockIncus({ name: "pi-template", exists: false });
+	const client = new IncusClient({ endpoint: mock.socketPath, project: "pi-agents" });
+	const restricted = { restricted: "true", "restricted.devices.disk": "allow", "restricted.devices.disk.paths": "/home/u" };
+	mock.host.projects["pi-agents"] = { name: "pi-agents", config: { ...restricted } };
+	const paths = () => mock.host.projects["pi-agents"].config["restricted.devices.disk.paths"];
+	try {
+		// Already covered (including the root itself): nothing to do.
+		assert.equal(await allowProjectDir(client, "/home/u/code/p"), false);
+		assert.equal(await allowProjectDir(client, "/home/u"), false);
+		assert.equal(await allowProjectDir(client, "/home/user2/p"), true, "a sibling sharing a string prefix is not covered");
+		// Outside the roots: the directory itself is added, not its parent; once.
+		const log: string[] = [];
+		assert.equal(await allowProjectDir(client, "/srv/app", (m) => log.push(m)), true);
+		assert.equal(paths(), "/home/u,/home/user2/p,/srv/app");
+		assert.equal(await allowProjectDir(client, "/srv/app"), false);
+		assert.equal(await allowProjectDir(client, "/srv/other"), true);
+		assert.match(log[0], /allowed \/srv\/app/);
+
+		// A client that can't edit the project (restricted certificate) changes nothing.
+		mock.host.projectsReadOnly = true;
+		assert.equal(await allowProjectDir(client, "/data/x"), false);
+		assert.equal(paths(), "/home/u,/home/user2/p,/srv/app,/srv/other");
+		mock.host.projectsReadOnly = false;
+
+		// Stricter or absent disk policies are left alone.
+		for (const config of [{ ...restricted, "restricted.devices.disk": "managed" }, { ...restricted, restricted: "false" }, { ...restricted, "restricted.devices.disk.paths": "" }]) {
+			mock.host.projects["pi-agents"].config = { ...config };
+			assert.equal(await allowProjectDir(client, "/data/x"), false);
+			assert.deepEqual(mock.host.projects["pi-agents"].config, config);
+		}
+		delete mock.host.projects["pi-agents"];
+		assert.equal(await allowProjectDir(client, "/data/x"), false, "project not readable");
+	} finally {
+		client.close();
+		await mock.close();
+	}
 });
 
 test("no template yet: a clear error pointing at /incus-setup", async () => {
@@ -86,7 +125,7 @@ test("first session clones the template and mounts the project at its own path; 
 		// Second session: same VM, nothing re-created, no second snapshot.
 		const posts = mock.host.bodies.length;
 		const again = await ensureProjectVm(client, { dir, agent, shareMount });
-		assert.deepEqual(again, { name: vm.name, type: "virtual-machine", created: false });
+		assert.deepEqual(again, { name: vm.name, type: "virtual-machine", created: false, allowed: false });
 		assert.equal(mock.host.bodies.length, posts);
 		assert.deepEqual(clone.snapshots, ["clean-base"]);
 

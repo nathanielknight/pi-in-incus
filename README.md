@@ -43,12 +43,13 @@ Start pi anywhere and run:
 ```
 /incus-setup check          # read-only: what's there, what's missing, how to fix it
 /incus-setup                # create what's missing, then connect this session
-/incus-setup --allow ~/code # only let VMs mount directories under ~/code (default: your home)
+/incus-setup --allow ~/code # let VMs mount directories under ~/code (default: your home)
 ```
 
 `/incus-setup` checks the host, lists what it will create and asks before creating it:
 
-- the Incus project `pi-agents` (restricted, at most 20 VMs, disks only from the allowed directories);
+- the Incus project `pi-agents` (restricted, at most 20 VMs, disks only from the allowed directories;
+  starting pi in a directory outside them adds that directory, see below);
 - the network ACL `pi-egress` (blocks private, link-local and metadata ranges; allows DNS, HTTP(S), SSH);
 - the network `pibr0` (a NAT bridge for these VMs only, IPv4 only, with that ACL);
 - the profile `pi-agent` (4 CPU, 8 GiB RAM, 40 GiB disk, filtered NIC, hourly snapshots);
@@ -78,6 +79,12 @@ node extension/setup.ts --help        # all options: --pool, --network, --image,
 cd ~/code/myproject
 pi
 ```
+
+If the directory isn't under one of the allowed roots, pi adds the directory itself (not its
+parent) to the project's allowed paths: starting pi there is the request to share it. That needs
+credentials that may edit the project, such as the `incus-admin` socket. A restricted TLS
+certificate can't, so with one, only the roots an admin allowed can be mounted. Set
+`PI_INCUS_AUTO_ALLOW=0` to turn this off.
 
 The first session in a directory takes under a minute longer while it clones the template and boots
 the project's VM (`pi-<dirname>-<hash>`); later sessions reuse it. pi never stops these VMs; stop
@@ -112,6 +119,7 @@ Environment variables:
 | `PI_INCUS_TEMPLATE` | `pi-template` | VM that project VMs are cloned from |
 | `PI_INCUS_USER`, `_UID`, `_GID`, `_HOME` | `agent`, 1000, 1000, `/home/agent` | Guest account for commands |
 | `PI_INCUS_AUTOSTART` | `1` | Start a stopped VM |
+| `PI_INCUS_AUTO_ALLOW` | `1` | Add the project directory to the Incus project's allowed disk paths if it isn't covered |
 | `PI_INCUS_SNAPSHOT_ON_START` | `0` | Snapshot the VM at the start of each session |
 | `PI_INCUS_DEVBOX` | `auto` | `off` to ignore `devbox.json` |
 | `PI_INCUS_ENV` | | Extra guest environment, `K=V,K2=V2` |

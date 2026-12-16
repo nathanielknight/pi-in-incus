@@ -74,6 +74,12 @@ export interface ProjectVmOptions {
 	autostart?: boolean;
 	/** Where the share device is mounted in the guest. Default SHARE_MOUNT (tests change it). */
 	shareMount?: string;
+	/**
+	 * Add `dir` to the project's allowed disk paths if it isn't covered yet (default true). Starting
+	 * pi in a directory is the request to share it; this only works for clients that may edit the
+	 * project, so a restricted TLS certificate stays confined to the roots the admin allowed.
+	 */
+	allowDir?: boolean;
 	log?: (msg: string) => void;
 }
 
@@ -81,6 +87,8 @@ export interface ProjectVm {
 	name: string;
 	type: string;
 	created: boolean;
+	/** Whether `dir` was just added to the project's allowed disk paths. */
+	allowed: boolean;
 }
 
 /** Find or clone the project's VM, attach the directory, start it and mount the view. */
@@ -93,6 +101,8 @@ export async function ensureProjectVm(client: IncusClient, opts: ProjectVmOption
 	const log = opts.log ?? (() => {});
 	const instPath = `/1.0/instances/${encodeURIComponent(name)}`;
 	const device = { type: "disk", source: dir, path: shareMount };
+
+	const allowed = opts.allowDir !== false && (await allowProjectDir(client, dir, log));
 
 	let inst: InstanceInfo | undefined;
 	try {
@@ -167,13 +177,49 @@ export async function ensureProjectVm(client: IncusClient, opts: ProjectVmOption
 	if (!mounted) {
 		throw new Error(`${dir} is not mounted in VM ${name} (nothing at ${shareMount}). Check the "${PROJECT_DEVICE}" disk device.`);
 	}
-	return { name, type: inst.type, created };
+	return { name, type: inst.type, created, allowed };
+}
+
+/** Directories under which `restricted.devices.disk.paths` lets disks be mounted. */
+function coveredBy(roots: string[], dir: string): boolean {
+	return roots.some((r) => {
+		const root = r.replace(/\/+$/, "") || "/";
+		return root === "/" || dir === root || dir.startsWith(`${root}/`);
+	});
+}
+
+/**
+ * If the Incus project restricts host disks to some roots and `dir` isn't under any of them, add
+ * `dir` itself (not its parent). Best effort: a client that can't read or edit the project (a
+ * restricted certificate) leaves it unchanged, and Incus's refusal is explained later.
+ */
+export async function allowProjectDir(client: IncusClient, dir: string, log: (msg: string) => void = () => {}): Promise<boolean> {
+	const projectPath = `/1.0/projects/${encodeURIComponent(client.project)}`;
+	let config: Record<string, string>;
+	try {
+		config = (await client.json<{ config?: Record<string, string> }>("GET", projectPath)).metadata.config ?? {};
+	} catch {
+		return false;
+	}
+	// Only widen an existing allow-list. "managed"/"block" (or an unrestricted project) are left alone.
+	if (config.restricted !== "true" || config["restricted.devices.disk"] !== "allow") return false;
+	const roots = (config["restricted.devices.disk.paths"] ?? "").split(",").filter(Boolean);
+	if (roots.length === 0 || coveredBy(roots, dir)) return false;
+	try {
+		await client.json("PATCH", projectPath, { config: { "restricted.devices.disk.paths": [...roots, dir].join(",") } });
+	} catch {
+		return false;
+	}
+	log(`allowed ${dir} as a disk source in project ${client.project}`);
+	return true;
 }
 
 function explainDiskError(e: unknown, dir: string): unknown {
 	if (e instanceof IncusError && /disk|path|restrict/i.test(e.message)) {
 		return new Error(
-			`Incus refused to share ${dir}: ${e.message}. Allow its parent with: /incus-setup --allow <dir> (or node extension/setup.ts create --allow <dir>).`,
+			`Incus refused to share ${dir}: ${e.message}. pi adds the directory it starts in to the project's allowed paths when its ` +
+				`credentials may edit the project; these can't (a restricted certificate?). Ask the Incus admin to allow it: ` +
+				`/incus-setup --allow <dir> (or node extension/setup.ts create --allow <dir>).`,
 		);
 	}
 	return e;

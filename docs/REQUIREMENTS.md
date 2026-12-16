@@ -36,7 +36,7 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 | `restricted` | `true` | Turns on the restrictions below. |
 | `restricted.virtual-machines.lowlevel` | `block` | No `raw.qemu` and similar keys, which are host escape hatches. |
 | `restricted.containers.privilege` | `unprivileged` | In case someone creates containers there. |
-| `restricted.devices.disk` + `restricted.devices.disk.paths` | `allow` + the allowed roots (`--allow`, default your home directory) | Project directories are mounted into their VMs, but only from under these roots; a client using this project can't mount anything else from the host. |
+| `restricted.devices.disk` + `restricted.devices.disk.paths` | `allow` + the allowed roots (`--allow`, default your home directory) | Project directories are mounted into their VMs, but only from under these roots. A client that may edit the project (the `incus-admin` socket) adds each directory pi is started in; a restricted certificate (C2) can't, so it can mount nothing else from the host. |
 | `restricted.devices.nic` | `managed` | Only managed networks. |
 | `restricted.networks.access` | `pibr0` | Pins the network. |
 | `restricted.snapshots` | `allow` | **Default is `block`** in a restricted project. Without this, `/incus-snapshot`, `/incus-restore` and `PI_INCUS_SNAPSHOT_ON_START` fail. |
@@ -78,7 +78,7 @@ restore. So the agent works on your files at the paths you know, as with stock p
 | P1 | One VM per project directory, reused across sessions. | Name `pi-<dirname>-<hash of realpath>`; `user.pi.project-dir` records the owner directory, and using the VM for another directory is refused. |
 | P2 | New VMs are fast and identical. | Copy of `pi-template/clean-base` (copy-on-write on ZFS/btrfs), then the clone's own `clean-base` snapshot. |
 | P3 | The mount can't hide the guest's own files. | `/`, top-level directories and anything under `/etc`, `/usr`, `/var`, `/nix`, `/root`, the agent's home, … are refused. |
-| P4 | Only directories you allowed can be mounted. | `restricted.devices.disk.paths` on the project (§3). |
+| P4 | Only directories you allowed, or (with project-editing credentials) started pi in, can be mounted. | `restricted.devices.disk.paths` on the project (§3). |
 | P5 | No silent fallback. | If the template is missing or the directory isn't mounted, the tools refuse to run. |
 
 Trade-offs, as with stock pi: the agent can change or delete files in the project directory, and VM
