@@ -102,7 +102,7 @@ stock pi, so use git to undo changes; VM snapshots don't cover it.
 
 ## Configuration
 
-Environment variables (a flag wins over a variable):
+Environment variables:
 
 | Variable | Default | |
 |---|---|---|
@@ -110,7 +110,6 @@ Environment variables (a flag wins over a variable):
 | `PI_INCUS_TLS_CERT`, `_KEY`, `_SERVER_CERT` | | Client certificate, key and pinned server certificate, for HTTPS |
 | `PI_INCUS_PROJECT` | `pi-agents` | Incus project |
 | `PI_INCUS_TEMPLATE` | `pi-template` | VM that project VMs are cloned from |
-| `--incus NAME`, `PI_INCUS_INSTANCE` | `pi-<dirname>-<hash>` | Use this VM instead |
 | `PI_INCUS_USER`, `_UID`, `_GID`, `_HOME` | `agent`, 1000, 1000, `/home/agent` | Guest account for commands |
 | `PI_INCUS_AUTOSTART` | `1` | Start a stopped VM |
 | `PI_INCUS_SNAPSHOT_ON_START` | `0` | Snapshot the VM at the start of each session |

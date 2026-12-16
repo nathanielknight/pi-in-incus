@@ -116,6 +116,17 @@ describe("real Incus VM", { skip: !DIR && "set PI_INCUS_REAL_DIR" }, () => {
 		assert.equal(await sh("pgrep -xc sleep || true"), "0");
 	});
 
+	test("each command runs in its own systemd scope", async () => {
+		const [a, b] = [await sh("cat /proc/self/cgroup"), await sh("cat /proc/self/cgroup")];
+		assert.match(a, /\/pi-exec-[0-9a-f-]{36}\.scope$/);
+		assert.notEqual(a, b);
+	});
+
+	test("timeout also kills children that cleared their environment", async () => {
+		await assert.rejects(bash("env -i sleep 4343 & setsid sleep 4343 & sleep 4343", 2), /timed out|timeout/i);
+		assert.equal(await sh("pgrep -xc sleep || true"), "0");
+	});
+
 	test("a background process does not hold the command open", async () => {
 		const start = Date.now();
 		assert.equal(await sh("python3 -m http.server 8123 & echo started"), "started");

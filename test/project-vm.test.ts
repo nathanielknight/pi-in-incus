@@ -108,7 +108,7 @@ test("first session clones the template and mounts the project at its own path; 
 	}
 });
 
-test("an existing VM without the project device (named with --incus) gets it attached", { skip: !haveBindfs && "needs bindfs and /dev/fuse" }, async () => {
+test("an existing VM without the project device (named explicitly) gets it attached", { skip: !haveBindfs && "needs bindfs and /dev/fuse" }, async () => {
 	const mock = await startMockIncus({ name: "my-vm", status: "Running", mountDisks: true });
 	const client = new IncusClient({ endpoint: mock.socketPath, project: "pi-agents" });
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pvm-"));

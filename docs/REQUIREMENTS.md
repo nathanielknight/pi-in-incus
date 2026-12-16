@@ -50,7 +50,7 @@ Put agent VMs in their own **restricted project** (`/incus-setup` or `node exten
 | # | Requirement | Level |
 |---|---|---|
 | V1 | `incus-agent` must be running in the guest: **every** files and exec call goes through it. Images from `images:` include it. For custom images, install the agent and its systemd unit, or rely on the `agent:config` drive. | MUST |
-| V2 | The guest needs `/bin/sh`, `/proc`, `tr`, `grep` and `kill`, which the process-tree sweep uses on timeout or abort. It should have `bash`; the extension probes for it and falls back to `sh`. | MUST / SHOULD |
+| V2 | The guest needs `/bin/sh` and systemd (`/usr/bin/systemd-run`, `/usr/bin/systemctl`): each command runs in its own transient scope, and a timeout or abort kills the scope's cgroup. It should have `bash`; the extension probes for it and falls back to `sh`. | MUST / SHOULD |
 | V3 | Use a `/cloud` image variant (e.g. `images:ubuntu/24.04/cloud`) so that `cloud-init.user-data` is applied. | SHOULD |
 | V4 | Readiness: a VM reports `Running` long before its agent answers. The extension polls `exec /bin/true` (up to 120 s, 300 s for a new clone), the setup command waits for the `/var/lib/pi-agent-ready` marker that cloud-init writes at the end, and a new clone waits for `cloud-init status --wait`. | MUST (handled) |
 | V7 | Clones re-run cloud-init (a copy gets a new instance id), so every step of `cloud-init.yaml` must be idempotent and cheap the second time: Nix and devbox installs are skipped if present, `package_upgrade` is off. | MUST (handled) |

@@ -89,7 +89,7 @@ Configuration is through environment variables, documented at the top of `extens
 `PI_INCUS_ENDPOINT` (unix socket or `https://…`), `PI_INCUS_PROJECT` (`pi-agents`),
 `PI_INCUS_TEMPLATE` (`pi-template`), `PI_INCUS_TLS_*`, `PI_INCUS_USER/UID/GID/HOME`
 (`agent`/1000/1000), `PI_INCUS_AUTOSTART`, `PI_INCUS_SNAPSHOT_ON_START`, `PI_INCUS_DEVBOX`
-(`auto`|`off`) and `PI_INCUS_ENV`. `--incus NAME` / `PI_INCUS_INSTANCE` override the VM name.
+(`auto`|`off`) and `PI_INCUS_ENV`.
 
 The extension **fails closed**. If there's no template yet, the directory can't be mounted, or the
 view can't be set up, the four tools refuse to run (they never fall back to the host) and the error
@@ -193,7 +193,7 @@ Details are in `REQUIREMENTS.md` §4.3.
 | `write.writeFile`, `edit.writeFile` | `POST …/files` with `X-Incus-write: overwrite`. New files get `X-Incus-uid/gid` of the agent and mode 0644; existing files keep their owner and mode. |
 | `write.mkdir` | `POST …/files` with `X-Incus-type: directory`, one level at a time (the API isn't recursive) |
 | `bash.exec` | `POST …/exec` (`wait-for-websocket`, non-interactive, `user`/`group`/`cwd`/`environment`), then 4 websockets (stdin, stdout, stderr, control), then `GET /1.0/operations/<id>/wait` → `return` |
-| abort / timeout | `{"command":"signal","signal":9}` on the control socket, plus a `/proc/*/environ` sweep for this command's marker variable to kill background children |
+| abort / timeout | `{"command":"signal","signal":9}` on the control socket, plus `systemctl kill --signal=SIGKILL` on the command's transient scope to kill background children (each command starts as root via `systemd-run --scope --uid --gid`, which switches to the agent) |
 
 The protocol details were taken from the Incus source (`cmd/incusd/instance_exec.go`,
 `instance_file.go`, `shared/ws/rwc.go`): binary frames carry data, an empty text frame or close frame
@@ -227,8 +227,8 @@ are byte-identical. The final results below are from earendil-works/pi.
   first session clones `pi-template/clean-base` with the `project` device and config key, leaves
   the template stopped, snapshots the clone, and mounts the project at its own path (guest-root
   writes land as uid 1234 on the host); a second session reuses the VM and posts nothing; a stopped
-  VM is restarted and re-mounted; a VM can't be pointed at another directory; a VM named with
-  `--incus` gets the device attached; a share that never appears fails closed.
+  VM is restarted and re-mounted; a VM can't be pointed at another directory; an existing VM given by name
+  gets the device attached; a share that never appears fails closed.
 - **The session e2e run passed 3/3**, in pi's harness, with the session's cwd as the project:
   - pi's own extension loader registers exactly `bash/edit/read/write` plus the 5 commands.
   - A full `AgentSession` with a scripted model doing write → edit → read → bash: a VM was cloned
@@ -243,8 +243,9 @@ are byte-identical. The final results below are from earendil-works/pi.
 - **Negative control:** with bindfs's ownership mapping removed, the two ownership assertions fail
   (files owned by uid 0), so the e2e tests do detect root-owned files in the project.
 - **`tsc --noEmit` is clean** against pi's types.
-- A control experiment showed that without the `/proc` sweep, background children survive a
-  killed command, so the sweep is necessary and the timeout test really exercises it.
+- A control experiment showed that killing only the top process leaves background children alive,
+  and that the earlier `/proc` environ sweep missed children started with `env -i` or `setsid`. So
+  the scope kill is necessary and the timeout tests really exercise it.
 
 ## Is this obviated by pi's code mode?
 
