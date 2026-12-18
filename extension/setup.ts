@@ -500,6 +500,25 @@ export async function createSandbox(
 			done(`template ${opts.template}`, false);
 		}
 
+		// A completed baseline is reusable even if a previous setup failed to stop the VM.
+		const stopTemplate = async () => {
+			if ((await proj.getInstance(opts.template)).status === "Stopped") return;
+			log(`stopping ${opts.template}`);
+			try {
+				await proj.setState(opts.template, "stop", false, 300);
+			} catch (e) {
+				// Shutdown may complete just after Incus's deadline.
+				if ((await proj.getInstance(opts.template)).status === "Stopped") return;
+				throw new Error(`Template baseline ${opts.template}/${opts.snapshot} is available, but shutdown failed: ${(e as Error).message}. ` +
+					`Inspect the guest and retry: incus --project ${opts.project} stop ${opts.template} --timeout 300. No forced stop was attempted.`);
+			}
+		};
+		if ((await proj.listSnapshots(opts.template)).includes(opts.snapshot)) {
+			done(`snapshot ${opts.snapshot}`, false);
+			await stopTemplate();
+			return result;
+		}
+
 		if (inst.status !== "Running") {
 			log(`starting ${opts.template}`);
 			await proj.setState(opts.template, "start");
@@ -548,8 +567,7 @@ export async function createSandbox(
 			done(`snapshot ${opts.snapshot}`, true);
 		}
 		// The template only exists to be cloned.
-		log(`stopping ${opts.template}`);
-		await proj.setState(opts.template, "stop");
+		await stopTemplate();
 		return result;
 	} finally {
 		admin.close();

@@ -482,8 +482,13 @@ export async function startMockIncus(opts: MockOptions = {}): Promise<MockIncus>
 				}
 				if (sub === "snapshots") {
 					if (parts[4]) return inst.snapshots.includes(parts[4]) ? send(res, 200, sync({ name: parts[4] })) : notFound(res, "Snapshot not found");
-					if (req.method === "GET") return send(res, 200, sync(inst.snapshots.map((s) => `/1.0/instances/${inst.name}/snapshots/${s}`)));
+					if (req.method === "GET") {
+						const project = url.searchParams.get("project");
+						const query = project && project !== "default" ? `?project=${encodeURIComponent(project)}` : "";
+						return send(res, 200, sync(inst.snapshots.map((s) => `/1.0/instances/${inst.name}/snapshots/${encodeURIComponent(s)}${query}`)));
+					}
 					const body = JSON.parse((await readBody(req)).toString("utf8")) as { name: string };
+					if (inst.snapshots.includes(body.name)) return send(res, 409, errorBody(409, "Snapshot already exists"));
 					inst.snapshots.push(body.name);
 					return send(res, 202, doneOp());
 				}

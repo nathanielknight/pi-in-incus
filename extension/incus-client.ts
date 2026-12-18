@@ -284,8 +284,8 @@ export class IncusClient {
 		return (await this.json<{ name: string; status: string; type: string }>("GET", this.inst(name))).metadata;
 	}
 
-	async setState(name: string, action: "start" | "stop" | "restart", force = false): Promise<void> {
-		const env = await this.json("PUT", `${this.inst(name)}/state`, { action, timeout: 60, force });
+	async setState(name: string, action: "start" | "stop" | "restart", force = false, timeout = 60): Promise<void> {
+		const env = await this.json("PUT", `${this.inst(name)}/state`, { action, timeout, force });
 		if (env.operation) await this.waitOperation(env.operation);
 	}
 
@@ -330,7 +330,7 @@ export class IncusClient {
 
 	async listSnapshots(name: string): Promise<string[]> {
 		const env = await this.json<string[]>("GET", `${this.inst(name)}/snapshots`);
-		return env.metadata.map((u) => decodeURIComponent(u.split("/").pop() ?? u));
+		return env.metadata.map((u) => decodeURIComponent(new URL(u, "http://incus").pathname.split("/").pop() ?? ""));
 	}
 
 	// ---------------------------------------------------------------- files

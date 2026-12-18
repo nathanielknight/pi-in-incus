@@ -161,15 +161,55 @@ test("create: provisions project, ACL, profile and template VM, waits for cloud-
 
 		// Second run: nothing new, nothing re-posted.
 		const before = mock.host.bodies.length;
+		const requestsBefore = mock.requests.length;
 		const again = await createSandbox({ endpoint: mock.socketPath }, opts);
 		assert.deepEqual(again.created, []);
 		assert.equal(again.kept.length, 6);
 		assert.equal(mock.host.bodies.length, before);
+		assert.ok(!mock.requests.slice(requestsBefore).some((r) => r.startsWith("PUT /1.0/instances/pi-template/state") || r.startsWith("POST /1.0/instances/pi-template/exec")));
 		assert.deepEqual(mock.instance.snapshots, ["clean-base"]);
 
 		// A pibr0 without the ACL would leave egress open.
 		delete mock.host.networks.pibr0!.config!["security.acls"];
 		await assert.rejects(createSandbox({ endpoint: mock.socketPath }, opts), /does not have the pi-egress ACL/);
+	});
+});
+
+test("snapshot lists decode names without including project queries", async () => {
+	await withMock(async (mock) => {
+		mock.instance.snapshots.push("clean-base", "name?with#reserved%characters");
+		for (const project of ["default", "pi-agents"]) {
+			const client = new IncusClient({ endpoint: mock.socketPath, project });
+			try {
+				assert.deepEqual(await client.listSnapshots("pi-template"), mock.instance.snapshots);
+			} finally {
+				client.close();
+			}
+		}
+	}, { exists: true });
+});
+
+test("create: shutdown failure preserves baseline and retry only stops the template", async (t) => {
+	await withMock(async (mock, marker) => {
+		const opts = defaultSetupOptions({ readyMarker: marker, allow: [codeRoot] });
+		const original = IncusClient.prototype.setState;
+		const patched = t.mock.method(IncusClient.prototype, "setState", async function (this: IncusClient, ...[name, action, force, timeout]: Parameters<IncusClient["setState"]>) {
+			if (action === "stop") {
+				assert.equal(force, false);
+				assert.equal(timeout, 300);
+				throw new Error("context deadline exceeded");
+			}
+			return original.call(this, name, action, force, timeout);
+		});
+		await assert.rejects(createSandbox({ endpoint: mock.socketPath }, opts), /baseline .* is available, but shutdown failed.*No forced stop/);
+		assert.deepEqual(mock.instance.snapshots, ["clean-base"]);
+		assert.equal(mock.instance.status, "Running");
+		patched.mock.restore();
+		const before = mock.requests.length;
+		const result = await createSandbox({ endpoint: mock.socketPath }, opts);
+		assert.deepEqual(result.created, []);
+		assert.equal(mock.instance.status, "Stopped");
+		assert.ok(!mock.requests.slice(before).some((r) => r.startsWith("POST /1.0/instances/pi-template/")));
 	});
 });
 
